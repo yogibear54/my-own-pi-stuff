@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Durability Gap · Pi Durable</title>
+<meta name="description" content="Why in-memory agent loops lose work and double-charge customers, and the four ideas Pi Durable uses to fix it.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="why-durable" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 01 · Foundations</p>
+	<h1>The durability gap</h1>
+	<p class="lede">An agent loop looks harmless until the process dies between “I charged the card” and “I saved the receipt”. Pi Durable is built around that gap. This chapter names the failure modes, then gives you the four ideas the rest of the tutorial keeps using.</p>
+	<div class="article-meta">
+		<span>⏱ 12 min read</span>
+		<span>Level: foundations</span>
+		<span>No code required</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>Where a normal agent loop loses work</li>
+			<li>Why retries can duplicate effects</li>
+			<li>What “commit before show” actually guarantees</li>
+			<li>The four ideas behind Pi Durable</li>
+		</ul>
+	</section>
+
+	<h2 id="the-loop">The loop everyone writes first</h2>
+	<p>Most agent code starts as a conversation array, a model call, and a tool loop. It is a good shape. It is also entirely in memory:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">naive-agent.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const messages: Message[] = [];
+
+while (true) {
+	const reply = await model(messages);          // 1. call the model
+	messages.push(reply);                         // 2. remember it
+
+	for (const call of reply.toolCalls) {
+		const result = await runTool(call);         // 3. do the effect
+		messages.push(result);                      // 4. remember the result
+	}
+
+	if (reply.toolCalls.length === 0) return reply;
+}</code></pre>
+	</div>
+
+	<p>Four operations, three of them in memory. If the process stops at any point, the next process starts with an empty array — or worse, with a half-written one. The model has no idea what happened. The user sees a spinner, then a timeout. The effect may have landed anyway.</p>
+
+	<h2 id="failure-modes">Seven ways it breaks</h2>
+	<p>These are not exotic. They are the normal weather of production agents.</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Failure</th><th>What is lost</th><th>What the next attempt does</th></tr></thead>
+			<tbody>
+				<tr><td>Crash before the input is stored</td><td>The user’s request</td><td>Nothing. The user retries; the first request is gone.</td></tr>
+				<tr><td>Crash during a streamed answer</td><td>The partial answer</td><td>Regenerates from scratch; the transcript may contain a torn message.</td></tr>
+				<tr><td>Crash after a tool’s effect</td><td>The tool result</td><td>Reruns the tool — a second email, refund, or file write.</td></tr>
+				<tr><td>Crash after the answer, before display</td><td>The visible answer</td><td>The user asks again; the model may take a different path and repeat effects.</td></tr>
+				<tr><td>Restart while work is queued</td><td>The queue</td><td>Queued follow-ups vanish silently.</td></tr>
+				<tr><td>Two workers for one conversation</td><td>Ordering</td><td>Interleaved writes, duplicated turns, or lost updates.</td></tr>
+				<tr><td>An error path</td><td>The record of what happened</td><td>No way to tell “never started” from “started and failed”.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<div class="callout callout--danger">
+		<p class="callout-title">The dangerous window</p>
+		<p>The worst moment is <strong>after an external effect, before its receipt is stored</strong>. The process cannot know whether the charge happened. Retrying may charge twice; not retrying may leave the user unpaid. This is not a database problem — it is an effect-design problem, and it needs an explicit answer.</p>
+	</div>
+
+	<h2 id="four-ideas">Four ideas that close the gap</h2>
+	<p>Pi Durable’s design follows from a small set of commitments. Once you see them, most of the API stops looking arbitrary.</p>
+
+	<div class="card-grid two">
+		<article class="card">
+			<span class="card-kicker">Idea 1</span>
+			<h3>Admit work before doing it</h3>
+			<p>A submission is stored before the model or a tool sees it. If the process dies, reopening storage still finds the request, the queue position, and whether it was answered. Admission is a durable fact, not a promise in memory.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Idea 2</span>
+			<h3>Commit before showing</h3>
+			<p>Entries and documents are committed atomically. The UI only ever sees committed state. A crash can lose the last throttled partial, never a committed answer. There is no “displayed but not saved” state to reconcile.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Idea 3</span>
+			<h3>Checkpoint every step</h3>
+			<p>Work is a state machine: <code>prepare → charge → confirm</code>, not one long function. After a restart, the runtime resumes at the last committed checkpoint. A phase reruns from its top, so the checkpoint must contain everything the next attempt needs.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Idea 4</span>
+			<h3>Make reruns safe</h3>
+			<p>Store an idempotency key before the effect, use memos for small first-writer-wins facts, and mark tools <code>replay: "safe"</code> only when rerunning is genuinely safe. Finished work is never repeated by accident; interrupted work is handled explicitly.</p>
+		</article>
+	</div>
+
+	<h2 id="commit-before-show">“Commit before show” is narrower than you think</h2>
+	<p>It is tempting to read “durable” as “exactly once”. It is not. Pi Durable gives you atomic commits and durable state; it cannot make an external API idempotent for you. The guarantee is:</p>
+	<ul>
+		<li><strong>Nothing is shown before it is committed.</strong> Watches, views, and event streams are derived from storage.</li>
+		<li><strong>Committed state survives a restart.</strong> A new process reads the same records and resumes.</li>
+		<li><strong>Every task transition is a checkpoint.</strong> The scheduler knows what was running, waiting, or sleeping.</li>
+	</ul>
+	<p>What it does <em>not</em> guarantee: that a charge, email, or webhook fired exactly once. That is your effect’s contract. The tools for making it safe are the effect sandwich, an idempotency key, and a terminal receipt.</p>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">A useful test</p>
+		<p>For every external side effect, ask: “If this runs twice with the same arguments, is that harmless?” If yes, a replay is cheap. If no, store a key before the call and make the receiver deduplicate it — or reconcile by querying the receiver after a restart.</p>
+	</div>
+
+	<h2 id="what-durable-adds">What Pi Durable adds to Pi</h2>
+	<p>Pi already has a model layer, an agent loop, and a terminal UI. Pi Durable is a separate package for applications that need the conversation, the task graph, and the application state to live in storage:</p>
+
+	<figure class="diagram">
+		<span class="diagram-label">The stack</span>
+		<div class="flow">
+			<div class="flow-col">
+				<div class="node node--accent"><strong>Your application</strong><span>HTTP, CLI, Durable Object, or UI</span></div>
+				<div class="node"><strong>@earendil-works/pi-durable</strong><span>Session, Harness, tasks, documents, submissions, tools</span></div>
+			</div>
+			<div class="flow-arrow">→</div>
+			<div class="flow-col">
+				<div class="node node--violet"><strong>@earendil-works/chord</strong><span>Context, document state, commit tracking</span></div>
+				<div class="node"><strong>@earendil-works/pi-ai</strong><span>Models, providers, messages, token usage</span></div>
+				<div class="node node--amber"><strong>@earendil-works/pi-codemode</strong><span>QuickJS sandbox for code mode</span></div>
+			</div>
+			<div class="flow-arrow">→</div>
+			<div class="flow-col">
+				<div class="node"><strong>Storage</strong><span>Memory · SQLite · JSONL · Durable Object SQLite</span></div>
+				<div class="node node--dashed"><strong>ExecutionEnv</strong><span>Files, shell, images — per conversation</span></div>
+			</div>
+		</div>
+		<figcaption>Pi Durable composes Chord’s document/context machinery with pi-ai’s model access. Code mode is optional and loaded only when you import it.</figcaption>
+	</figure>
+
+	<h2 id="feature-map">What is in the box</h2>
+	<p>The tutorial follows the runtime from the bottom up. This is the map if you are looking for a specific capability:</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Capability</th><th>What it gives you</th><th>Chapter</th></tr></thead>
+			<tbody>
+				<tr><td>Durable conversations</td><td>Atomic entries, context heads, reset, forks, watches</td><td>04</td></tr>
+				<tr><td>Typed documents</td><td>Application state committed with the transcript, history, migrations</td><td>05</td></tr>
+				<tr><td>Durable tasks</td><td>Checkpoints, effect sandwich, memos, sleeps, replay policy</td><td>06–07</td></tr>
+				<tr><td>Submissions and inbox</td><td>Steers, follow-ups, display-only writes, request IDs</td><td>08</td></tr>
+				<tr><td>Extensions and tools</td><td>Sections, hooks, wrappers, result channels, nested calls</td><td>09</td></tr>
+				<tr><td>Code mode</td><td>One durable JavaScript program, journal replay, tool discovery</td><td>10</td></tr>
+				<tr><td>Prompt and compaction</td><td>Positional system entries, cache-friendly prompts, per-model thresholds</td><td>11</td></tr>
+				<tr><td>Subagents and child tasks</td><td>Owned conversations, background teams, fail-fast fan-out</td><td>12</td></tr>
+				<tr><td>Hosting and wakeups</td><td>Node SQLite/JSONL, Cloudflare Durable Objects, alarms, telemetry</td><td>13</td></tr>
+				<tr><td>Production operations</td><td>Error rules, reports, parking, retention, testing, security</td><td>14</td></tr>
+				<tr><td>Capstone</td><td>An incident copilot with an exactly-once page and failure drills</td><td>15</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="what-it-is-not">What it is not</h2>
+	<ul>
+		<li><strong>Not a replacement for <code>pi-coding-agent</code>.</strong> The coding agent has its own terminal loop; Pi Durable is the runtime you embed in your own product or service.</li>
+		<li><strong>Not a prompt framework.</strong> Prompt sections are plain functions; there is no template language to learn.</li>
+		<li><strong>Not a workflow engine for arbitrary distributed systems.</strong> It is a durable agent harness: one storage, one process at a time, tasks attached to conversations.</li>
+		<li><strong>Not magic exactly-once.</strong> Reruns are explicit. Replay-safe tools and idempotent effects are your responsibility.</li>
+		<li><strong>Not stable yet.</strong> The package is experimental; the changelog contains breaking changes. Pin a version and read it before upgrading.</li>
+	</ul>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">One process owns a storage</p>
+		<p>There is no cross-process locking. SQLite and JSONL assume a single writer process. Cloudflare Durable Objects give you that single-writer guarantee per object. If you need multiple workers, give each an independent storage or put a single writer in front.</p>
+	</div>
+
+	<h2 id="the-rest">How the tutorial is organized</h2>
+	<p>Chapters 2–3 give you the shape and a working app. Chapters 4–8 are the core runtime you will use every day: transcripts, documents, tasks, recovery, and the inbox. Chapters 9–12 are composition: extensions, code mode, prompts/compaction, and subagents. Chapters 13–15 are shipping: hosts, operations, and a capstone. The reference has signatures, status tables, and the footguns worth taping to your monitor.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">3 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. What does “commit before show” guarantee?</legend>
+			<label><input type="radio" name="q1" value="a"> Every external effect happens exactly once.</label>
+			<label><input type="radio" name="q1" value="b"> Any state the UI sees is already durable, so a restart can recover it.</label>
+			<label><input type="radio" name="q1" value="c"> The model never produces a wrong answer.</label>
+			<p class="quiz-explain">It guarantees the visible state is committed. Exactly-once effects still depend on idempotency keys and replay policy.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. A crash happens after a card charge but before the receipt is saved. What makes the retry safe?</legend>
+			<label><input type="radio" name="q2" value="a"> Retrying faster.</label>
+			<label><input type="radio" name="q2" value="b"> Hoping the bank ignores duplicate charges.</label>
+			<label><input type="radio" name="q2" value="c"> Storing an idempotency key before the charge and having the receiver deduplicate it.</label>
+			<p class="quiz-explain">The key must be durable before the effect. The receiver must treat the second call with the same key as the same charge.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. Which statement about Pi Durable is true?</legend>
+			<label><input type="radio" name="q3" value="a"> It is a durable agent harness built on Chord documents and pi-ai model access.</label>
+			<label><input type="radio" name="q3" value="b"> It replaces the model provider with its own inference engine.</label>
+			<label><input type="radio" name="q3" value="c"> It is a distributed lock service for multiple writers.</label>
+			<p class="quiz-explain">It composes Chord and pi-ai; it is not an inference engine, and it assumes one writer per storage.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

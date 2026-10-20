@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code Mode · Pi Durable</title>
+<meta name="description" content="Let the model write one durable JavaScript program that calls tools as nested calls and survives a restart in Pi Durable.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="code-mode" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 10 · Advanced</p>
+	<h1>Code mode</h1>
+	<p class="lede">Code mode gives the model a JavaScript runtime instead of a single tool call. Every <code>tools.foo()</code> inside the script is still a real durable tool call — but the results stay in the sandbox, and the script survives a restart by replaying a journal.</p>
+	<div class="article-meta">
+		<span>⏱ 20 min read</span>
+		<span>Level: advanced</span>
+		<span>Interactive replay lab</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>When code mode is better than one call at a time</li>
+			<li>How the sandbox, journal, and replay work</li>
+			<li>How restart, divergence, and timeouts are handled</li>
+			<li>How namespaces, tool discovery, and <code>models.*</code> work</li>
+			<li>What changes on Cloudflare</li>
+		</ul>
+	</section>
+
+	<h2 id="why">Why a program instead of a call</h2>
+	<p>A model that can only call one tool per turn pays a round trip for every step. Code mode lets it write one program that lists files, reads two of them, searches for a symbol, and returns a summary — all in one model response. The tools are still independently durable and observable; the difference is who orchestrates them.</p>
+
+	<div class="card-grid">
+		<article class="card">
+			<span class="card-kicker">Fewer turns</span>
+			<h3>One response, many calls</h3>
+			<p>The script can loop, branch, and combine results without waiting for a new model request after each call.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Still durable</span>
+			<h3>Each call is a task</h3>
+			<p>Hooks, output limits, replay policy, usage, and abort all apply to every nested call, exactly as if the model had issued it directly.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Restartable</span>
+			<h3>The journal is the trick</h3>
+			<p>The script is deterministic, and each result is journaled before delivery. After a crash, the VM replays the same script and feeds the stored results back in order.</p>
+		</article>
+	</div>
+
+	<h2 id="setup">Setup</h2>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">codemode.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { CodemodeSandbox } from "@earendil-works/pi-codemode";
+import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+
+registry.install(
+	createCodemodeExtension({
+		sandbox: new CodemodeSandbox({
+			memoryLimitBytes: 256 * 1024 * 1024,
+		}),
+		namespaces: [
+			{ name: "github", description: "GitHub", prefix: "mcp__github__" },
+		],
+		inlineBudget: 3000,
+		models: true,
+	}),
+);</code></pre>
+	</div>
+
+	<p>The extension adds a <code>codemode</code> tool and a prompt section. The tool is <code>callers: ["model"]</code>, <code>replay: "safe"</code>, and constrained by a generous output limit (4 MiB / 100,000 lines); the script’s own token budget is the primary bound.</p>
+
+	<h2 id="script">What the model writes</h2>
+	<p>The script is a JavaScript body with top-level await and return. It sees the conversation’s tools as <code>tools.&lt;name&gt;(args)</code>, plus a small set of globals. It has no Node, filesystem, network, or real timers.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">script.js (written by the model)</span><span class="code-lang">js</span></div>
+<pre><code class="language-js">// @options: {"max_output_tokens": 10000, "timeout_ms": 60000}
+
+const files = await tools.bash({ command: "ls src" });
+const source = await tools.read({ path: "src/app.ts" });
+
+console.log(`found ${files.output.split("\n").length} entries`);
+return text(`app.ts is ${source.length} characters`);</code></pre>
+	</div>
+
+	<p>The optional first line sets the output token budget and the script deadline. <code>tools.bash</code> is a schema tool: it resolves with <code>{ output, exitCode, ... }</code> even for a nonzero exit, so the script checks <code>exitCode</code>. A schema-less tool resolves with its text output. Other failures reject with an error the script may catch.</p>
+
+	<h2 id="journal">The journal and deterministic replay</h2>
+	<figure class="diagram">
+		<span class="diagram-label">Restart path</span>
+		<div class="flow">
+			<div class="node node--accent"><strong>VM executes</strong><span>tools.bash()</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node"><strong>journal result</strong><span>written before delivery</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--amber"><strong>crash</strong><span>process lost</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--violet"><strong>replay VM</strong><span>same start data</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--accent"><strong>reattach by key</strong><span>finished call, stored result</span></div>
+		</div>
+		<figcaption>The VM is deterministic. It reaches the same call with the same arguments; the journal supplies the result, and the nested task is not executed again.</figcaption>
+	</figure>
+
+	<p>The sandbox runs the script deterministically: a virtual clock, seeded randomness, and UTC. Each result the script receives is written to a journal <strong>before</strong> it is delivered. After a crash, Pi Durable starts the VM again from the recorded start data and feeds the journal back in the same order. The script makes the same calls with the same arguments; those calls reattach to their existing nested tasks by key, and the script continues.</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Document</th><th>Scope</th><th>Holds</th></tr></thead>
+			<tbody>
+				<tr><td><code>pi.codemode.run</code></td><td>task</td><td>Module version, start time, seed, fingerprint, deadline, tools/namespaces, output budget, store snapshot, result.</td></tr>
+				<tr><td><code>pi.codemode.journal</code></td><td>task</td><td>Delivered results in order, with VM call IDs, times, and issued counts.</td></tr>
+				<tr><td><code>pi.codemode.store</code></td><td>conversation</td><td><code>store()</code>/<code>load()</code> values. Rewindable and fork <code>asOf</code>.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">The guarantee</p>
+		<p>Finished nested calls never run again. The script resumes where it was. External effects of a replay-safe nested tool still need their own idempotency — the journal guarantees the <em>call result</em>, not the outside world.</p>
+	</div>
+
+	<h2 id="lab">Lab: crash and replay</h2>
+	<p>Step the script, crash it, then replay. Watch the journal entries turn into “replayed” results while the execution counters stay at one for each nested call.</p>
+
+	<div data-demo="journal"></div>
+
+	<h2 id="divergence">Divergence, deadlines, and upgrades</h2>
+	<p>Replay assumes the script takes the same path. If it does not, the call ends with an error instead of guessing:</p>
+	<ul>
+		<li>a call count differs from the recorded issued count;</li>
+		<li>the VM waits without issuing the next journaled call;</li>
+		<li>a call uses another name or different arguments;</li>
+		<li>the script ends while a recorded entry still expects a call;</li>
+		<li>the sandbox fingerprint or the code-mode module version changed;</li>
+		<li>the <code>timeout_ms</code> deadline passed while the process was down.</li>
+	</ul>
+
+	<p>A run the sandbox ends as <code>aborted</code> without the script asking for it — for example the host closed the sandbox while shutting down — decides nothing. No outcome is stored; the next process replays the script.</p>
+
+	<h2 id="discovery">Namespaces and tool discovery</h2>
+	<p>Tools are grouped into namespaces by a name prefix. The longest matching prefix wins; a typical use is one namespace per MCP server (<code>mcp__github__</code>). The prompt section lists callable tools as TypeScript declarations within an inline token budget.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">discovery.js</span><span class="code-lang">js</span></div>
+<pre><code class="language-js">const matches = await searchTools("pull request", { limit: 5 });
+const spec = await describeTool(matches[0].name);
+const github = await describeNamespace("github");
+
+console.log(Object.keys(ALL_TOOLS).length, spec, github);</code></pre>
+	</div>
+
+	<p>If the inline budget cannot fit every tool, the section says so and points at <code>searchTools()</code>. Deferred tools are left out of the section; scripts can still find them through search. This keeps large MCP catalogs out of every prompt.</p>
+
+	<h2 id="models">Models inside scripts</h2>
+	<p>Scripts see a model catalog and two paid effects:</p>
+	<ul>
+		<li><code>models.getModelsOfType(type, provider?)</code>, <code>getAvailableOfType(...)</code>, <code>getModelOfType(...)</code> — catalog lookups, journaled.</li>
+		<li><code>models.classify(model, { state, images?, questions })</code> — runs as an internal nested tool.</li>
+		<li><code>models.generateImages(model, { input })</code> — runs as an internal nested tool.</li>
+	</ul>
+	<p>The paid calls get their own durable task, live row, abort, usage, and replay policy. At most four run at once. Their names are hidden from the prompt and tool search. <code>models: false</code> disables the whole group.</p>
+
+	<h2 id="output">Output formatting</h2>
+	<p>A successful result reads like a coding-agent tool result: a header, the script’s output, and the return value. Adjacent text is joined; multiple text items are marked; <code>console</code> lines are collected into one block. On failure, the result includes the error and the calls made before it, which are not undone.</p>
+	<p>Text past <code>max_output_tokens</code> keeps its start and end, notes how much was cut, and spills the full text to a temp file. Images are saved to files and named in the output; the result’s <code>details.calls</code> lists every nested call with its status, duration, and a truncated error.</p>
+
+	<h2 id="store">store() and load()</h2>
+	<p><code>store(key, value)</code> and <code>load(key)</code> keep JSON values per conversation. They are a small key-value scratchpad for scripts, not application state. A fork sees the store as it was at the fork entry. A successful script’s writes are applied per key in the transaction that commits its result; a failed script changes nothing.</p>
+
+	<h2 id="cloudflare">On Cloudflare</h2>
+	<p>Do not run QuickJS in the same Durable Object as the Harness. QuickJS is synchronous; a ten-second script would block the session object for ten seconds. Deploy the sandbox as a separate Worker and use <code>RemoteCodemodeSandbox</code> from <code>@earendil-works/pi-codemode/portable</code>:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">worker.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { RemoteCodemodeSandbox } from "@earendil-works/pi-codemode/portable";
+
+const sandbox = new RemoteCodemodeSandbox({
+	tools,
+	timeoutMs: 60_000,
+	remote: () =&gt; env.CODEMODE_SANDBOX.getByName(sessionId),
+});</code></pre>
+	</div>
+
+	<p>Bind the sandbox class with <code>script_name</code> so it is a separate deployment; binding a class from the agent’s own Worker reintroduces the blocking. The VM’s memory and CPU limits share the isolate budget, so keep the interrupt budget below the Worker CPU limit and avoid image processing unless images are small.</p>
+
+	<h2 id="safety">What code mode does and does not protect</h2>
+	<ul>
+		<li><strong>It bounds execution:</strong> memory limit, deadline, output limit, and no host APIs except the tools you expose.</li>
+		<li><strong>It does not make dangerous tools safe:</strong> a script can call <code>bash</code> if <code>bash</code> is callable. Use <code>callers</code>, <code>modelTools</code>, and hooks to decide what the model may reach.</li>
+		<li><strong>It is not a multi-tenant security boundary by itself:</strong> run untrusted code in a separate Worker/container with its own limits and credentials.</li>
+	</ul>
+
+	<h2 id="next">Next: the prompt and the window</h2>
+	<p>Code mode changes what the model can do; the system prompt and compaction decide what it knows and how long the conversation can run. Chapter 11 covers sections, positional system entries, agent configuration, and compaction thresholds.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. What makes a code-mode script replayable after a crash?</legend>
+			<label><input type="radio" name="q1" value="a"> The script is stored as a screenshot.</label>
+			<label><input type="radio" name="q1" value="b"> A deterministic VM plus a journal of results written before delivery.</label>
+			<label><input type="radio" name="q1" value="c"> The model rewrites the script from the transcript.</label>
+			<p class="quiz-explain">Same start data, clock, seed, and results in the same order produce the same calls. Finished calls reattach by key.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. A script takes a different branch after restart than it did before. What happens?</legend>
+			<label><input type="radio" name="q2" value="a"> The runtime follows the new branch silently.</label>
+			<label><input type="radio" name="q2" value="b"> It reruns every nested call from scratch.</label>
+			<label><input type="radio" name="q2" value="c"> The call ends with an error instead of guessing.</label>
+			<p class="quiz-explain">Divergence is detected from issued counts, names, arguments, and journal expectations. The runtime fails the call rather than inventing a history.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. What does <code>tools.bash()</code> resolve with for a nonzero exit?</legend>
+			<label><input type="radio" name="q3" value="a"> Its structured value, including <code>exitCode</code>, so the script can check it.</label>
+			<label><input type="radio" name="q3" value="b"> A rejected promise with no value.</label>
+			<label><input type="radio" name="q3" value="c"> An empty string.</label>
+			<p class="quiz-explain"><code>bash</code> declares a schema and answers a nonzero exit with an error result that still carries the structured value.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>4. On Cloudflare, where should the QuickJS VM run?</legend>
+			<label><input type="radio" name="q4" value="a"> In the same Durable Object as the Harness.</label>
+			<label><input type="radio" name="q4" value="b"> In a separately deployed sandbox Worker, bound with <code>script_name</code>.</label>
+			<label><input type="radio" name="q4" value="c"> In the browser.</label>
+			<p class="quiz-explain">A synchronous VM in the session object blocks it. A separate Worker keeps the session responsive and isolates CPU/memory.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

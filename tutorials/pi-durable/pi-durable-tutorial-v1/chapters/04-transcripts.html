@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transcripts &amp; Commits · Pi Durable</title>
+<meta name="description" content="Entries, active context, heads, reset, compaction, forks, atomic commits, and watches in Pi Durable.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="transcripts" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 04 · Core runtime</p>
+	<h1>Transcripts &amp; commits</h1>
+	<p class="lede">A conversation is an append-only transcript. What the model sees is a derived view over the active range. Once you separate those two ideas, reset, compaction, forks, edits, and watches all become the same small set of rules.</p>
+	<div class="article-meta">
+		<span>⏱ 18 min read</span>
+		<span>Level: core</span>
+		<span>Interactive lab</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>How entries separate the model channel from the app channel</li>
+			<li>How heads, edits, resets, and compactions change context without deleting history</li>
+			<li>What a commit can do atomically — and what it must never await</li>
+			<li>How to follow committed state with views, watches, and agent events</li>
+		</ul>
+	</section>
+
+	<h2 id="entry">An entry is an immutable fact</h2>
+	<p>Every transcript record has the same shape. Identity and ordering are assigned by the Session; the content is yours.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">EntryRecord (simplified)</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">type EntryRecord = {
+	id: EntryId;
+	conversationId: ConversationId;
+	kind: string;                 // "pi.user", "pi.assistant", "app.note", ...
+	model?: readonly Message[];   // what the model sees
+	data?: JsonValue;             // what your UI sees
+	head?: EntryId;               // start a new active context here
+	edits?: readonly ContextEdit[]; // context-only overrides
+	byTaskId?: TaskId;            // stamped when durable work appended it
+};</code></pre>
+	</div>
+
+	<p>The split between <code>model</code> and <code>data</code> is not cosmetic. It lets you:</p>
+	<ul>
+		<li>append a display-only chat note with no model message, so it appears instantly and never enters the prompt;</li>
+		<li>attach structured diagnostics or UI metadata to a tool result without bloating what the model reads;</li>
+		<li>render a custom input kind (a mention, a form submission) while still sending the user text to the model.</li>
+	</ul>
+
+	<p>Pi Durable defines six built-in entry kinds. Anything else is application-defined; the only rule is that your kinds must not start with <code>pi.</code>.</p>
+
+	<h2 id="history-vs-context">History vs active context vs model context</h2>
+	<p>Three different things, often confused:</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>View</th><th>What it contains</th><th>How to get it</th></tr></thead>
+			<tbody>
+				<tr><td><strong>Stored history</strong></td><td>Every entry ever appended to this conversation or inherited from a fork parent.</td><td><code>conversation.entries(...)</code></td></tr>
+				<tr><td><strong>Active transcript</strong></td><td>The newest head marker plus non-head entries from its <code>head</code> through the tail.</td><td><code>conversation.context().entries</code> or <code>viewState().entries</code></td></tr>
+				<tr><td><strong>Model context</strong></td><td>The reduced message list sent to the provider: edits applied, tool results reordered, aborted/error messages excluded, baseline first.</td><td><code>conversation.context().messages</code></td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>A <strong>head</strong> is a pointer that starts a new active context. It does not delete anything. A reset writes <code>head: "self"</code>; a compaction writes <code>head: firstKept</code> and puts a summary in the compaction entry. Older entries remain in storage and remain visible to <code>entries()</code>.</p>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">The raw transcript is not the prompt</p>
+		<p>Do not feed <code>entries()</code> to a provider. Use <code>context().messages</code> if you need the exact model context. The transcript may contain display-only entries, old pre-reset turns, tool results out of order, and aborted attempts.</p>
+	</div>
+
+	<h2 id="derive">The derivation rules, in plain language</h2>
+	<p>The exact algorithm is in the specification; these are the rules that explain the behavior you will see:</p>
+	<ol>
+		<li>Find the newest visible entry with a <code>head</code> at or before the cutoff. Start there.</li>
+		<li>Scan forward. The newest <code>edit</code> targeting an entry wins: <code>omit</code> removes it, <code>replace</code> substitutes messages.</li>
+		<li>Keep positional system messages: they carry prompt and tool changes as patches.</li>
+		<li>Move each assistant’s tool results directly after the call, in call order, ahead of intervening user/system messages.</li>
+		<li>Synthesize an error result for a call with no result (fork cut, interrupted tail). Drop results with no preceding call.</li>
+		<li>Exclude model-less entries and assistant messages whose stop reason is <code>aborted</code>, <code>error</code>, or <code>deferred</code>.</li>
+		<li>Move the first system message to the front when only user messages precede it, or when it is the baseline. This keeps the provider’s prompt cache warm.</li>
+	</ol>
+
+	<p><code>ContextView.contributions</code> exposes each entry’s messages after edits but before tool-result ordering, which is useful for debugging a surprising prompt.</p>
+
+	<h2 id="lab">Lab: derive a context</h2>
+	<p>Click the actions to append a reset or compaction, apply a context edit, or fork. Watch the stored history stay intact while the right-hand model view changes.</p>
+
+	<div data-demo="context"></div>
+
+	<h2 id="reset">Reset and handoff</h2>
+	<p><code>reset()</code> starts a new context. The model no longer sees older entries, but they are not deleted.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">reset.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await root.reset(undefined, ctx); // start from nothing
+await root.reset("We were fixing the flaky login test. Continue.", ctx); // handoff note
+
+// While busy, the reset is queued like a write.
+// When placed during a tool round, the current run ends.
+// A tool can request the same with control: { handoff: "..." }.</code></pre>
+	</div>
+
+	<p>A reset admission is durable. If the process dies after admission but before placement, the queued reset is still there. A queued reset also holds back display-only writes so they cannot be hidden by the new context.</p>
+
+	<h2 id="fork">Forks</h2>
+	<p><code>fork(at, options)</code> creates a new conversation that sees its parent’s entries through <code>at</code>, <strong>inclusively</strong>. The child gets a fresh provider session identity and the parent’s agent as of that entry. The parent is unchanged.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">fork.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const branch = await root.fork(entryId, {
+	ownership: { kind: "ownerless" },
+}, ctx);
+
+// The same view without creating a conversation:
+const view = await root.context(ctx, { at: entryId });
+console.log(view.messages);</code></pre>
+	</div>
+
+	<p>Forking is how you implement “try another approach from here” without mutating the original. Documents with <code>fork: "asOf"</code> are copied as of the fork entry; <code>"current"</code> copies the latest value; <code>"initial"</code> starts fresh. Task-owned documents are never forked.</p>
+
+	<h2 id="commit">What one commit can do</h2>
+	<p>A commit can mix record writes and document writes:</p>
+	<ul>
+		<li>create a conversation or fork;</li>
+		<li>append entries;</li>
+		<li>create, replace, or settle tasks and submissions;</li>
+		<li>create, change, or retire documents.</li>
+	</ul>
+	<p>All of it is one atomic batch. If the callback throws, or settlement fails, nothing is stored. If the callback writes nothing, no storage commit happens at all.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">commit-rules.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await root.commit(async (tx) =&gt; {
+	// Table reads are fine before the first table write.
+	const conversation = await tx.conversation(root.id);
+	if (!conversation) throw new Error("missing");
+
+	// First table write: after this, table reads throw ReadAfterWrite.
+	const entry = await tx.appendEntry(root.id, {
+		kind: "app.checkpoint",
+		data: { step: 3 },
+	});
+
+	// Document reads and writes are still fine.
+	const doc = await tx.doc(Notes, root.id);
+	doc.lastStep = 3;
+
+	return entry.id;
+}, ctx);</code></pre>
+	</div>
+
+	<div class="callout callout--danger">
+		<p class="callout-title">Never hold the mutation line</p>
+		<p>An async commit callback runs on the Session’s single mutation line. Do not await a model, a tool, a network request, a human, a nested <code>session.commit()</code>, or a Session read that queues on the line. The callback should only build the write set.</p>
+	</div>
+
+	<h3 id="listeners">Listeners and rollback</h3>
+	<ul>
+		<li>A throwing <strong>commit callback</strong> rolls back that commit and rejects it.</li>
+		<li>A throwing <strong>commit listener</strong> does not roll back; it is reported as <code>listener_error</code> and the other listeners still run.</li>
+		<li>A <strong>storage error</strong> is different: it fails the Harness and closes it. See Chapter 14.</li>
+		<li>Commit listeners run synchronously after adoption. State/watch callbacks run later, off the line.</li>
+	</ul>
+
+	<h2 id="views">Views and watches</h2>
+	<p>A UI should render committed state, not guess from promises. There are two levels:</p>
+
+	<div class="code-tabs">
+		<div class="tabbar" role="tablist">
+			<button role="tab" aria-selected="true">viewState()</button>
+			<button role="tab" aria-selected="false">watch()</button>
+			<button role="tab" aria-selected="false">watchEvents()</button>
+		</div>
+		<div class="tabpanel active">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">view-state.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const view = await root.viewState(ctx);
+view.subscribe((value) =&gt; {
+	// value.entries: active transcript
+	// value.docs["pi.live"]: running generation/tools
+	// value.docs["pi.inbox"], pi.usage, pi.agent, pi.provider
+	render(value);
+});
+// later: view.dispose();</code></pre>
+			</div>
+		</div>
+		<div class="tabpanel">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">watch.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const watch = await root.watch(ctx);
+render(watch.value); // state at attachment
+
+watch.start(async (value, ops) =&gt; {
+	// value: whole view, ops: exact Chord operations of each commit
+	await send(ops); // e.g. to a remote client that applies them
+});
+// later: await watch.stop();</code></pre>
+			</div>
+		</div>
+		<div class="tabpanel">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">events.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { watchEvents } from "@earendil-works/pi-durable";
+
+const stream = await watchEvents(harness, root.id, ctx);
+initialize(stream.snapshot); // entries, run, generation, tools, compactions, inbox, agent, usage
+
+stream.start(async (events) =&gt; {
+	for (const event of events) console.log(event.type);
+});
+// later: await stream.stop();</code></pre>
+			</div>
+		</div>
+	</div>
+
+	<p>Watches deliver one callback at a time. A slow watch keeps at most <strong>100 undelivered frames</strong>; after that, the pending suffix is replaced by one frame with the newest whole view. A late joiner or reconnector starts from the current state; nothing is replayed. If you need every transition, use the event stream and accept that it may replace a backlog with a fresh snapshot.</p>
+
+	<h2 id="events">Agent events are derived, not stored</h2>
+	<p><code>watchEvents()</code> translates commits into coding-agent-style events: <code>run_start</code>, <code>message_start</code>, <code>message_update</code> with text deltas, <code>tool_execution_start</code>, <code>compaction_end</code>, and so on. It covers exactly one conversation, emits only after the commit that makes an event true, and its protocol is experimental. The snapshot replaces everything a consumer holds; every other event applies on top.</p>
+
+	<h2 id="streaming">Streaming is committed partials</h2>
+	<p>The model streams into the conversation’s <code>pi.live</code> document. Partial text and tool output are committed at most every 100 ms by default (<code>settings.progress</code> changes the interval). A crash loses at most that window; the final answer entry always has the complete text. A UI can watch <code>LiveDoc</code> and render only committed partials.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">stream.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { LiveDoc } from "@earendil-works/pi-durable";
+
+const live = (await harness.watchDoc(LiveDoc, root.id, ctx))!;
+live.start((value) =&gt; {
+	const block = value?.generation?.message?.content.find((c) =&gt; c.type === "text");
+	if (block?.type === "text") process.stdout.write(block.text.slice(printed));
+});
+harness.resume();</code></pre>
+	</div>
+
+	<h2 id="next">Next: state that is not a transcript</h2>
+	<p>Entries are facts about the conversation. Application state — todos, sandboxes, approvals, feature flags — belongs in documents. Chapter 5 defines them, versions them, and shows how they join the same commit.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. A reset writes a new <code>pi.reset</code> entry. What happens to the older entries?</legend>
+			<label><input type="radio" name="q1" value="a"> They are deleted from storage.</label>
+			<label><input type="radio" name="q1" value="b"> They stay in storage; the new head starts a new active context.</label>
+			<label><input type="radio" name="q1" value="c"> They are copied into the reset entry’s data.</label>
+			<p class="quiz-explain">A head changes subsequent context; it does not remove history. <code>entries()</code> still sees them.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. Which list is safe to send to a provider as the conversation?</legend>
+			<label><input type="radio" name="q2" value="a"> <code>conversation.entries()</code></label>
+			<label><input type="radio" name="q2" value="b"> <code>viewState().entries</code></label>
+			<label><input type="radio" name="q2" value="c"> <code>conversation.context().messages</code></label>
+			<p class="quiz-explain">Only the model context has edits applied, tool results ordered, excluded stop reasons removed, and the baseline placed first.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. A commit callback performs a table write, then calls <code>tx.conversation(...)</code>. What happens?</legend>
+			<label><input type="radio" name="q3" value="a"> It throws <code>ReadAfterWrite</code>.</label>
+			<label><input type="radio" name="q3" value="b"> It returns the updated record.</label>
+			<label><input type="radio" name="q3" value="c"> It silently reads stale data.</label>
+			<p class="quiz-explain">Reads before the first table write; use the creation method’s return value instead of reading it back. Document access remains available.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>4. A remote UI falls 200 commits behind. What does its watch receive?</legend>
+			<label><input type="radio" name="q4" value="a"> All 200 frames, in order.</label>
+			<label><input type="radio" name="q4" value="b"> A permanent error.</label>
+			<label><input type="radio" name="q4" value="c"> One frame with the newest whole view, replacing the undelivered suffix.</label>
+			<p class="quiz-explain">Watches keep at most 100 undelivered frames, then collapse to the latest view. Reconnecting clients start from current state; nothing is replayed.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

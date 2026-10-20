@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Documents · Pi Durable</title>
+<meta name="description" content="Typed, versioned application state that commits atomically with the transcript in Pi Durable.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="documents" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 05 · Core runtime</p>
+	<h1>Documents</h1>
+	<p class="lede">Entries describe what happened. Documents describe what is true now. They are typed JSON, versioned, fork-aware, and committed in the same transaction as the transcript — which is exactly what application state needs.</p>
+	<div class="article-meta">
+		<span>⏱ 17 min read</span>
+		<span>Level: core</span>
+		<span>Interactive lab</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>When state belongs in a document instead of an entry</li>
+			<li>Scopes, families, history modes, and fork behavior</li>
+			<li>How <code>checkpointWhen</code> bounds replay cost</li>
+			<li>How to time-travel with <code>snapshotAsOf()</code></li>
+			<li>Patterns for approvals, sandboxes, todos, and extension state</li>
+		</ul>
+	</section>
+
+	<h2 id="why">Why a second kind of state?</h2>
+	<p>If you only had entries, every piece of application state would become an event you replay: “todo added”, “todo completed”, “sandbox assigned”. That is possible, but it makes the common question — “what are the todos right now?” — a fold over history, and it makes concurrent updates easy to get wrong.</p>
+	<p>A document is the current value, stored as a base plus deltas, addressable by <code>(kind, scope)</code>. Entries remain the audit log. Documents are the working set. Both can change in one commit:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">atomic.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await conversation.commit(async (tx) =&gt; {
+	const todos = await tx.doc(Todos, conversation.id);
+	const entry = await tx.appendEntry(conversation.id, {
+		kind: "app.todo-added",
+		data: { text: "write the migration" },
+	});
+
+	todos.items.push({ text: "write the migration", done: false, entryId: entry.id });
+}, ctx);
+// The event and the current state land together, or neither does.</code></pre>
+	</div>
+
+	<h2 id="define">Defining a document</h2>
+	<p>Every definition needs a stable <code>kind</code>, a positive integer <code>version</code>, a scope, an initial value, and a <code>checkpointWhen</code> predicate. <code>checkpointWhen</code> is required — there is no default.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">documents.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { defineDoc } from "@earendil-works/pi-durable";
+
+type Todo = { text: string; done: boolean; entryId?: number };
+
+const Todos = defineDoc&lt;{ items: Todo[] }&gt;({
+	kind: "app.todos",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () =&gt; ({ items: [] }),
+	checkpointWhen: () =&gt; false,
+});</code></pre>
+	</div>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+			<tbody>
+				<tr><td><code>kind</code></td><td>Stable logical name. Do not start it with <code>pi.</code> unless you are extending the runtime.</td></tr>
+				<tr><td><code>version</code></td><td>Schema version. A stored document older than the definition runs <code>migrate</code>.</td></tr>
+				<tr><td><code>scope</code></td><td><code>"session"</code>, <code>"conversation"</code>, or <code>"task"</code>. Determines the owner ID you pass to <code>tx.doc()</code>.</td></tr>
+				<tr><td><code>history</code></td><td><code>"latest"</code> keeps only the current value. <code>"rewindable"</code> keeps old values readable with <code>snapshotAsOf()</code>.</td></tr>
+				<tr><td><code>fork</code></td><td>What a forked conversation starts with: <code>"initial"</code>, <code>"current"</code>, or <code>"asOf"</code> (the value at the fork entry).</td></tr>
+				<tr><td><code>initial</code></td><td>Factory for the first value. For a family, receives the family seed.</td></tr>
+				<tr><td><code>migrate</code></td><td>Optional: transform an older stored value to the current version.</td></tr>
+				<tr><td><code>checkpointWhen</code></td><td>Required predicate. Return <code>true</code> to store this change as a complete base, bounding how much history must be replayed.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="scopes">Scopes and families</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Scope</th><th>Address</th><th>Typical use</th></tr></thead>
+			<tbody>
+				<tr><td><code>session</code></td><td><code>tx.doc(Global)</code></td><td>App-wide config, a feature flag, a cache of provider capabilities.</td></tr>
+				<tr><td><code>conversation</code></td><td><code>tx.doc(Doc, conversationId)</code></td><td>Per-chat state: todos, approval queue, selected sandbox, UI mode.</td></tr>
+				<tr><td><code>task</code></td><td><code>tx.doc(Doc, taskId)</code></td><td>State owned by one task, retired when the task becomes terminal.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>A <strong>family</strong> adds a string key: <code>tx.doc(Doc, conversationId, "alice")</code>. Use families for maps of independent values, such as one document per connected account or per nested tool call. The built-in code-mode journal and nested-call records are task-scoped families.</p>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">Task documents are temporary</p>
+		<p>Task-scoped documents are current-only, never forked, and retired when the task becomes terminal. Do not use them for durable business state that must outlive the task; write an entry or a conversation/session document instead.</p>
+	</div>
+
+	<h2 id="read-write">Reading and writing</h2>
+	<p>Inside a commit, <code>tx.doc()</code> returns an editable copy and creates the document on first use. Plain assignments to the copy are saved when the commit settles. Outside a commit, <code>snapshot()</code> reads a value and never creates one.</p>
+
+	<div class="code-tabs">
+		<div class="tabbar" role="tablist">
+			<button role="tab" aria-selected="true">write in a commit</button>
+			<button role="tab" aria-selected="false">read outside</button>
+			<button role="tab" aria-selected="false">observe</button>
+		</div>
+		<div class="tabpanel active">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">write.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await root.commit(async (tx) =&gt; {
+	const todos = await tx.doc(Todos, root.id);
+	todos.items.push({ text: "review the PR", done: false });
+	todos.items[0]!.done = true;
+	// saved atomically with the rest of this commit
+}, ctx);</code></pre>
+			</div>
+		</div>
+		<div class="tabpanel">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">read.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const latest = await root.snapshot(Todos, root.id, ctx);
+const atEntry = await root.snapshotAsOf(Todos, root.id, entryId, ctx);
+
+// Absent returns undefined; it does not create the document.
+console.log(latest?.items ?? []);</code></pre>
+			</div>
+		</div>
+		<div class="tabpanel">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">observe.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const state = await harness.documentState(Todos, root.id, ctx);
+state.subscribe((value, ops) =&gt; render(value));
+
+const watch = await harness.watchDoc(Todos, root.id, ctx);
+watch?.start((value) =&gt; render(value));
+// later: watch?.stop();</code></pre>
+			</div>
+		</div>
+	</div>
+
+	<p><code>snapshotAsOf()</code> is only available for <code>history: "rewindable"</code>. For a latest-only document, asking for an old value is an invalid read: it fails that call with <code>StorageRequestError</code>, not the Harness.</p>
+
+	<h2 id="lab">Lab: time travel and forks</h2>
+	<p>This lab uses a rewindable document. Move the selected entry, change the history mode, and fork the conversation to see what the child starts with.</p>
+
+	<div data-demo="doctime"></div>
+
+	<h2 id="checkpoint">checkpointWhen and bases</h2>
+	<p>Chord stores a document as a base plus a tail of deltas. A delta tail is cheap to write but expensive to replay after enough changes. <code>checkpointWhen(value, ops, info)</code> is your policy for “write a complete base now”.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">checkpoint-policy.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">checkpointWhen: (_value, _ops, info) =&gt; info.deltasSinceBase &gt;= 200</code></pre>
+	</div>
+
+	<p>The predicate is evaluated once per change. Creation and version transitions are always bases. Use <code>() =&gt; false</code> for ordinary changes when you do not need a periodic base; use a delta-count or size policy for hot documents. The exact <code>CheckpointInfo</code> fields are in the reference.</p>
+
+	<h2 id="versions">Versions and migrations</h2>
+	<p>Bump <code>version</code> when the shape changes, and provide <code>migrate(value, fromVersion)</code>. The migration runs when the document is loaded or written under the new definition. Keep migrations total and deterministic; they run inside a commit and a throw rolls it back.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">migrate.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const TodosV2 = defineDoc&lt;{ items: Todo[]; archived: Todo[] }&gt;({
+	kind: "app.todos",
+	version: 2,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () =&gt; ({ items: [], archived: [] }),
+	migrate: (old, from) =&gt; {
+		const value = old as { items: Todo[] };
+		return from &lt; 2
+			? { items: value.items, archived: [] }
+			: (value as { items: Todo[]; archived: Todo[] });
+	},
+	checkpointWhen: () =&gt; false,
+});</code></pre>
+	</div>
+
+	<h2 id="forks">Fork behavior</h2>
+	<p>When you fork a conversation, each document’s <code>fork</code> rule decides the child’s starting value:</p>
+	<ul>
+		<li><code>"initial"</code>: the child starts from the definition’s initial value. Use this for state that should not leak, such as a sandbox assignment or an approval grant.</li>
+		<li><code>"current"</code>: the child copies the parent’s latest value. Use this for accumulated context that should travel with the branch.</li>
+		<li><code>"asOf"</code>: the child copies the value as of the fork entry. This requires <code>history: "rewindable"</code>. Use this for audit-friendly state where the branch should see exactly what the parent saw at that point.</li>
+	</ul>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">Fork is not a shallow copy of effects</p>
+		<p>A fork copies documents and transcript history. It does not undo external effects, duplicate a sandbox, or clone a provider session. If the fork needs a fresh environment or credentials, assign them in the fork’s creating commit.</p>
+	</div>
+
+	<h2 id="patterns">Patterns that work well</h2>
+	<div class="card-grid two">
+		<article class="card">
+			<span class="card-kicker">Per-conversation sandbox</span>
+			<h3>Store the path, build the env</h3>
+			<p>A document holds <code>{ path?: string }</code>. The Harness’s <code>env</code> builder reads it and returns a <code>NodeExecutionEnv</code> for that directory. <code>fork: "initial"</code> means a branch gets no sandbox until the app assigns one.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Approval queue</span>
+			<h3>State plus events</h3>
+			<p>Keep the pending approvals in a document for fast rendering, and append an entry per decision for the audit trail. Both land in one commit, so the UI and the log cannot disagree.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Extension state</span>
+			<h3>Read through the api</h3>
+			<p>A tool or hook reads its own document through <code>api.snapshot()</code>; a prompt section uses <code>input.read.snapshot()</code>. Treat an absent document as the default. It never assumes the document exists just because the extension is installed.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">UI mode</span>
+			<h3>Latest, no history</h3>
+			<p>Plan mode, verbose mode, selected tab: <code>history: "latest"</code>, <code>fork: "current"</code> if the branch should keep the mode, and a trivial <code>checkpointWhen</code>. Do not pay for history you never read.</p>
+		</article>
+	</div>
+
+	<h2 id="footguns">Document footguns</h2>
+	<ul>
+		<li><strong>Do not store large blobs.</strong> Documents are JSON and are read/derived; put big outputs in entries or files and keep IDs in the document.</li>
+		<li><strong>Do not use <code>snapshot()</code> inside a commit.</strong> Read through <code>tx.doc()</code>; a Session read inside a commit can queue on the line and never resolve.</li>
+		<li><strong>Do not rely on absent documents being created.</strong> Only <code>tx.doc()</code> creates. Reads return <code>undefined</code>.</li>
+		<li><strong>Do not forget the <code>fork</code> rule.</strong> The default you choose becomes a security decision when a branch inherits credentials or grants.</li>
+		<li><strong>Do not make <code>checkpointWhen</code> depend on wall-clock time.</strong> Replays must be deterministic; use delta count, size, or value shape.</li>
+	</ul>
+
+	<h2 id="next">Next: tasks</h2>
+	<p>Documents hold state. Tasks hold progress. In Chapter 6 you will define a state machine, commit checkpoints, survive a crash mid-effect, and use memos and sleeps to make reruns safe and cheap.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. Which read never creates a document?</legend>
+			<label><input type="radio" name="q1" value="a"> <code>tx.doc(Todos, id)</code></label>
+			<label><input type="radio" name="q1" value="b"> <code>harness.snapshot(Todos, id, ctx)</code></label>
+			<label><input type="radio" name="q1" value="c"> <code>tx.doc(Todos, id, "key")</code></label>
+			<p class="quiz-explain">Only <code>tx.doc()</code> creates on first use. <code>snapshot()</code> reads and returns <code>undefined</code> when absent.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. You need the document value as it was at a specific entry. What must be true?</legend>
+			<label><input type="radio" name="q2" value="a"> The document must be task-scoped.</label>
+			<label><input type="radio" name="q2" value="b"> The document must use <code>fork: "current"</code>.</label>
+			<label><input type="radio" name="q2" value="c"> The document must use <code>history: "rewindable"</code>.</label>
+			<p class="quiz-explain"><code>snapshotAsOf()</code> reads rewindable history. A latest-only document has no old value to return.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. What does <code>checkpointWhen</code> control?</legend>
+			<label><input type="radio" name="q3" value="a"> Whether a change is stored as a complete base instead of a delta, bounding replay cost.</label>
+			<label><input type="radio" name="q3" value="b"> Whether the document is included in a fork.</label>
+			<label><input type="radio" name="q3" value="c"> Whether the document is visible to the model.</label>
+			<p class="quiz-explain">It is a required policy predicate. Creation and version transitions are always bases; ordinary changes follow your policy.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>4. A fork copies a document with <code>fork: "initial"</code>. What does the child see?</legend>
+			<label><input type="radio" name="q4" value="a"> The parent’s latest value.</label>
+			<label><input type="radio" name="q4" value="b"> The definition’s initial value.</label>
+			<label><input type="radio" name="q4" value="c"> The value at the fork entry.</label>
+			<p class="quiz-explain"><code>"initial"</code> starts fresh; <code>"current"</code> copies the latest; <code>"asOf"</code> copies the value at the fork entry.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

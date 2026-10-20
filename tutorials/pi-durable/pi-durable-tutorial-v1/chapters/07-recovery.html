@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recovery &amp; Scheduling · Pi Durable</title>
+<meta name="description" content="How the Pi Durable scheduler reserves tasks, waits for children, aborts ownership trees, and recovers after a crash.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="recovery" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 07 · Core runtime</p>
+	<h1>Recovery &amp; scheduling</h1>
+	<p class="lede">Defining a task is half the job. The other half is who runs it, who owns it, what happens when it waits, and how a new process decides what to resume. This chapter is the scheduler and the ownership tree.</p>
+	<div class="article-meta">
+		<span>⏱ 20 min read</span>
+		<span>Level: core</span>
+		<span>Interactive abort lab</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>How a task is reserved, run, stepped, and settled</li>
+			<li>How waiting, sleeping, and <code>completing</code> differ</li>
+			<li>How ownership determines abort and idle semantics</li>
+			<li>What a crash does to running, waiting, and sleeping tasks</li>
+			<li>How parking, <code>inspect()</code>, and the task graph help you recover</li>
+		</ul>
+	</section>
+
+	<h2 id="loop">The scheduler loop</h2>
+	<p>The scheduler is in-memory, but every decision it makes is written through the Session. It does not decide from stale memory: it reserves on the Session line, invokes the handler, and reconciles the result.</p>
+
+	<figure class="diagram">
+		<span class="diagram-label">One pass, simplified</span>
+		<div class="rail">
+			<div class="rail-step"><b>reserve</b><span>pending → running, atomically with migration</span></div>
+			<span class="rail-link"></span>
+			<div class="rail-step"><b>invoke</b><span>phase handler runs with a runtime</span></div>
+			<span class="rail-link"></span>
+			<div class="rail-step"><b>step</b><span>commit checkpoint / wait / sleep / terminal</span></div>
+			<span class="rail-link"></span>
+			<div class="rail-step"><b>decide</b><span>next phase, fault, handover, or finalize</span></div>
+		</div>
+		<figcaption>The scheduler also handles abort marks, <code>failFast</code> cascades, definition handover, and <code>completing</code> holds. A closed Harness writes stopped running tasks back as <code>pending</code> without counting a restart.</figcaption>
+	</figure>
+
+	<p>A task is runnable when it is <code>pending</code>, its definition resolves, it is not parked, and any wait or sleep condition is satisfied. Reservation atomically writes <code>running</code> (applying a migration if needed) so exactly one in-memory invocation owns the task.</p>
+
+	<h2 id="open">What happens when you open</h2>
+	<ol>
+		<li>Surviving <code>running</code> tasks are reconciled to <code>pending</code>. If a crash, eviction, or reset cut them off, their <code>restarts</code> counter increments.</li>
+		<li><code>waiting</code> and <code>sleeping</code> tasks stay parked; they hold no invocation, so there is nothing to repair.</li>
+		<li>Definitions are resolved from the registry. Missing, too-new, or unmigratable tasks are blocked, not guessed at.</li>
+		<li><code>resume()</code> starts scheduling. Submitting, waiting for a task, compacting, or aborting also starts it.</li>
+	</ol>
+
+	<div class="callout callout--note">
+		<p class="callout-title">Close is not a crash</p>
+		<p><code>close()</code> writes running tasks it stopped back as <code>pending</code> without incrementing <code>restarts</code>. A crash, eviction, or reset increments. That distinction is what makes the crash-loop guard meaningful.</p>
+	</div>
+
+	<h2 id="waiting">Waiting, sleeping, and completing</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>State</th><th>Why it exists</th><th>What ends it</th></tr></thead>
+			<tbody>
+				<tr><td><code>waiting</code></td><td>The task created child tasks and has nothing to do until they settle.</td><td>Every task in <code>on</code> is terminal (or <code>failFast</code> aborts the rest after a failure).</td></tr>
+				<tr><td><code>sleeping</code></td><td>The task is waiting for time, not for another task.</td><td>The Harness clock reaches <code>until</code>, or a host wakes it via <code>resume()</code>.</td></tr>
+				<tr><td><code>completing</code></td><td>The task committed a terminal outcome but still owns live work.</td><td>Its ordinary owned work drains; then the scheduler writes <code>terminal</code>.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>Wait policies are explicit. <code>failFast</code> aborts the remaining children when one fails; <code>allSettled</code> waits for all and lets the parent inspect every outcome. The scheduler rejects a wait that closes a cycle through waits and held owners, naming the cycle instead of leaving every task waiting forever.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">fan-out.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">pay: async (task, runtime, ctx) =&gt; {
+	await runtime.commit(async (tx) =&gt; {
+		const payments = [];
+		for (const card of task.input.cards) {
+			payments.push(
+				await tx.createTask(Payment, { card }, {
+					ownership: { kind: "task", taskId: task.id },
+				}),
+			);
+		}
+		return {
+			status: "waiting",
+			checkpoint: { phase: "decide", payments },
+			on: payments,
+			policy: "failFast",
+		};
+	}, ctx);
+},
+
+decide: async (task, runtime, ctx) =&gt; {
+	const outcomes = await runtime.outcomes(task.state.checkpoint.payments, ctx);
+	// ... commit the parent’s own outcome
+},</code></pre>
+	</div>
+
+	<h2 id="ownership">Ownership is the shape of the system</h2>
+	<p>Every task has exactly one owner: its conversation, or another task. Conversations can be owned by tasks too (subagents). The result is a tree, and the tree defines three things:</p>
+	<ul>
+		<li><strong>Abort:</strong> abort flows down, bottom-up in execution order.</li>
+		<li><strong>Idle:</strong> a parent is idle only when its ordinary owned work is idle.</li>
+		<li><strong>Cleanup:</strong> owned work does not outlive a failed or aborted owner.</li>
+	</ul>
+
+	<p>A conversation-owned task can be marked <code>background: true</code>. Background work is a boundary: it is excluded from ordinary idle waits, conversation aborts, and cascades. <code>root.abort(ctx, { background: true })</code> crosses that boundary deliberately.</p>
+
+	<figure class="diagram">
+		<span class="diagram-label">An ownership tree during one turn</span>
+		<div class="flow">
+			<div class="flow-col">
+				<div class="node node--accent"><strong>pi.generation</strong><span>conversation-owned run</span></div>
+				<div class="node"><strong>pi.tool · bash</strong><span>owned by generation</span></div>
+				<div class="node"><strong>app.subagent</strong><span>owned by generation</span></div>
+			</div>
+			<div class="flow-arrow">→</div>
+			<div class="flow-col">
+				<div class="node node--violet"><strong>child conversation</strong><span>owned by app.subagent</span></div>
+				<div class="node"><strong>pi.generation</strong><span>child run</span></div>
+				<div class="node"><strong>pi.tool · read</strong><span>owned by child run</span></div>
+			</div>
+			<div class="flow-arrow">·</div>
+			<div class="flow-col">
+				<div class="node node--dashed"><strong>app.reporter</strong><span>background anchor; survives ordinary abort</span></div>
+			</div>
+		</div>
+		<figcaption>The graph lists live tasks only. A task leaves when its terminal commit lands. Conversations owned by a task link to it through the conversation record, not through a task node.</figcaption>
+	</figure>
+
+	<h2 id="lab">Lab: abort cascade</h2>
+	<p>Click a node to inspect it, then abort the generation. The owned work is aborted before the owner’s abort handler runs; the background anchor survives.</p>
+
+	<div data-demo="graph"></div>
+
+	<h2 id="abort">Abort, precisely</h2>
+	<ol>
+		<li><code>abortTask(id)</code> or <code>Conversation.abort()</code> commits an abort mark. This is a durable fact.</li>
+		<li>The runtime signals the active invocation. Code that ignores the signal delays the abort; it does not prevent it.</li>
+		<li>The scheduler aborts ordinary owned work first, bottom-up. Each task’s abort handler runs only after the work it owns is done, so each layer can undo its own effects.</li>
+		<li>The abort handler must commit a terminal outcome. If it returns without progress, the task faults. If it is cut off <code>restartLimit</code> times, it faults.</li>
+		<li>A task whose definition is missing cannot run its abort handler; it settles <code>orphaned</code> instead.</li>
+	</ol>
+
+	<div class="callout callout--danger">
+		<p class="callout-title">Aborted vs orphaned</p>
+		<p><strong>Aborted</strong> means the abort handler ran and decided the outcome. <strong>Orphaned</strong> means no task code could run, so external effects may still be live. Treat orphaned tasks as an operational alert, not a normal cancellation.</p>
+	</div>
+
+	<h2 id="crash">Recovery by state</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>State when the process dies</th><th>What open does</th><th>What you should expect</th></tr></thead>
+			<tbody>
+				<tr><td><code>running</code>, mid-phase</td><td>Reconciles to <code>pending</code>; increments <code>restarts</code>; the phase reruns from its checkpoint.</td><td>Effects after the checkpoint may repeat. This is the window the effect sandwich protects.</td></tr>
+				<tr><td><code>running</code>, committing</td><td>The commit either landed or did not; storage is atomic.</td><td>Reopen and reuse the same <code>requestId</code>; do not assume the last call failed or succeeded.</td></tr>
+				<tr><td><code>waiting</code></td><td>Stays waiting; its children are reconciled independently.</td><td>No work is lost; the parent resumes when the children settle.</td></tr>
+				<tr><td><code>sleeping</code></td><td>Stays sleeping; the deadline is durable.</td><td>A due sleep runs on the next resume; a future sleep waits for the host clock/alarm.</td></tr>
+				<tr><td><code>completing</code></td><td>Outcome is held; owned work drains first.</td><td>The receipt becomes terminal only after the subtree is done.</td></tr>
+				<tr><td><code>terminal</code></td><td>Nothing.</td><td>Reopening finds a receipt, not a task to rerun.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="crash-loop">Crash loops and parked tasks</h2>
+	<p>Work that deterministically crashes its process before its next checkpoint would otherwise be resumed forever. The crash-loop guard counts consecutive cut-offs in <code>TaskRecord.restarts</code>:</p>
+	<ul>
+		<li>a crash, eviction, or reset that cuts off a running task counts;</li>
+		<li><code>close()</code> does not count;</li>
+		<li>a new state the task commits resets the count;</li>
+		<li>at <code>settings.restartLimit</code> (default <strong>5</strong>), the task is parked.</li>
+	</ul>
+
+	<p>A parked task is blocked with reason <code>restart_limit</code>, does not count as active in <code>wake()</code>, and is reported once as <code>task_parked</code>. <code>harness.retryTask(id)</code> clears the count and enables scheduling again. Set <code>restartLimit: Infinity</code> only if you have another way to stop a poison task.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">parked.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const inspection = await harness.inspect(ctx);
+
+for (const task of inspection.tasks) {
+	if (task.state.kind === "blocked" &amp;&amp; task.state.reason === "restart_limit") {
+		console.warn("parked:", task.record.id, task.record.kind);
+		// After fixing the cause:
+		await harness.retryTask(task.record.id, ctx);
+	}
+}</code></pre>
+	</div>
+
+	<h3 id="blocked">Blocked is not parked</h3>
+	<p>A task can be blocked for four reasons: <code>missing_task</code>, <code>task_too_old</code>, <code>migration_failed</code>, or <code>restart_limit</code>. The reason is derived from the registry and the record; it is not stored. Installing the missing definition can unblock the first two. A failed migration is retried only after a different definition object resolves for that kind.</p>
+
+	<h2 id="inspect">Inspect and the task graph</h2>
+	<p><code>inspect()</code> writes nothing and runs no task code. It returns scheduling state, live task inspections, and queued/placed submissions. <code>taskGraph()</code> returns the same live tasks as a Chord state for a panel or a debug view.</p>
+
+	<div class="code-tabs">
+		<div class="tabbar" role="tablist">
+			<button role="tab" aria-selected="true">inspect()</button>
+			<button role="tab" aria-selected="false">taskGraph()</button>
+			<button role="tab" aria-selected="false">waitForIdle()</button>
+		</div>
+		<div class="tabpanel active">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">inspect.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const { scheduling, tasks, submissions } = await harness.inspect(ctx);
+
+for (const task of tasks) {
+	console.log(task.record.id, task.record.kind, task.state.kind);
+}</code></pre>
+			</div>
+		</div>
+		<div class="tabpanel">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">graph.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const graph = await harness.taskGraph(ctx);
+graph.subscribe((value) =&gt; {
+	for (const node of Object.values(value.tasks)) {
+		console.log(node.id, node.kind, node.state.status, node.owner ?? "conversation");
+	}
+});
+// later: graph.dispose();</code></pre>
+			</div>
+		</div>
+		<div class="tabpanel">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">idle.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">// Ordinary ownership scope of every ownerless conversation:
+// no live non-background task anywhere below it.
+await harness.waitForIdle(ctx);
+
+// A single conversation’s ordinary scope:
+await root.waitForIdle(ctx);</code></pre>
+			</div>
+		</div>
+	</div>
+
+	<h2 id="reports">Reports: what went wrong</h2>
+	<p><code>onReport(error, info)</code> is the operational channel. <code>info.type</code> tells you the category, and the callback is wrapped so a throwing reporter cannot replace the original error.</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Report</th><th>Meaning</th></tr></thead>
+			<tbody>
+				<tr><td><code>session_failed</code></td><td>A storage error or the Harness’s own bookkeeping failed. Reopen; do not retry the call.</td></tr>
+				<tr><td><code>task_faulted</code></td><td>A phase threw, or an abort handler was cut off <code>restartLimit</code> times.</td></tr>
+				<tr><td><code>task_parked</code></td><td>The crash-loop guard parked the task. Offer <code>retryTask()</code>.</td></tr>
+				<tr><td><code>migration_failed</code></td><td><code>migrate</code> threw; the task is blocked.</td></tr>
+				<tr><td><code>task_outdated</code></td><td>The running task kept its old definition because the new one is missing or incompatible.</td></tr>
+				<tr><td><code>task_error</code></td><td><code>runtime.report()</code> or a failure running the task.</td></tr>
+				<tr><td><code>extension_error</code></td><td>A hook, wrapper, section, or tool failed; includes the extension name.</td></tr>
+				<tr><td><code>host_error</code></td><td>A host callback (<code>now</code>, <code>settings</code>, <code>env</code>, <code>models</code>, <code>setTimer</code>, <code>onWake</code>) threw.</td></tr>
+				<tr><td><code>listener_error</code></td><td>A commit/close/watch/view/document listener threw; the commit stands.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="idle">What “idle” means</h2>
+	<p><code>waitForIdle()</code> resolves when the ordinary ownership scope has no live non-background task. Waiting, sleeping, <code>completing</code>, and blocked tasks are still live, so they keep the scope non-idle; ordinary work below a background owner does not block it. If you need “everything including background”, abort or wait on those tasks explicitly.</p>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">A recovery checklist</p>
+		<p>On reopen: call <code>resume()</code>, inspect the graph, surface blocked/parked tasks, reuse request IDs for user intent, and never replay in-flight effects blindly. The scheduler handles the mechanics; your app decides what a parked task means.</p>
+	</div>
+
+	<h2 id="next">Next: the human side</h2>
+	<p>Recovery is only half of the story. While the agent is busy, the user keeps typing. Chapter 8 follows submissions into the inbox: steers, follow-ups, writes, rejections, and exactly-once request IDs.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. A process is closed normally while a task is running. What happens to the task?</legend>
+			<label><input type="radio" name="q1" value="a"> Its restart count increments and it may be parked.</label>
+			<label><input type="radio" name="q1" value="b"> It is written back as <code>pending</code>, uncounted.</label>
+			<label><input type="radio" name="q1" value="c"> It becomes terminal with an <code>aborted</code> outcome.</label>
+			<p class="quiz-explain">A close is not a crash. Only a crash, eviction, or reset counts toward <code>restartLimit</code>.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. What does <code>background: true</code> change?</legend>
+			<label><input type="radio" name="q2" value="a"> The task runs on another thread.</label>
+			<label><input type="radio" name="q2" value="b"> The task is never persisted.</label>
+			<label><input type="radio" name="q2" value="c"> It is excluded from ordinary idle waits and conversation aborts; a background abort can still reach it.</label>
+			<p class="quiz-explain">Background is a boundary in the ownership tree, not a different execution model.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. A task is blocked with reason <code>restart_limit</code>. What do you do?</legend>
+			<label><input type="radio" name="q3" value="a"> Fix the cause, then call <code>retryTask(id)</code>.</label>
+			<label><input type="radio" name="q3" value="b"> Delete the storage.</label>
+			<label><input type="radio" name="q3" value="c"> Submit the same input again; it will reuse the parked task automatically.</label>
+			<p class="quiz-explain">Parking is deliberate. <code>retryTask()</code> clears the restart count and enables scheduling; nothing does it implicitly.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>4. A parent committed a terminal outcome but still owns a live child. What status is it in?</legend>
+			<label><input type="radio" name="q4" value="a"> <code>terminal</code>, immediately.</label>
+			<label><input type="radio" name="q4" value="b"> <code>completing</code>, until the ordinary owned work drains.</label>
+			<label><input type="radio" name="q4" value="c"> <code>waiting</code>, because it is waiting for the child.</label>
+			<p class="quiz-explain"><code>completing</code> holds the decided outcome. The final terminal write happens once owned work is done.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

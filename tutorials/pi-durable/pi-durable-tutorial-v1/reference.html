@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reference &amp; Glossary · Pi Durable</title>
+<meta name="description" content="Pi Durable API reference, status tables, glossary, and the footguns worth taping to your monitor.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="assets/js/vendor/highlight.min.js" defer></script>
+<script src="assets/js/site.js" defer></script>
+<script src="assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="reference" data-root="">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Reference</p>
+	<h1>API, statuses &amp; footguns</h1>
+	<p class="lede">A compact map of the public surface, the discriminated unions you will switch on, and the mistakes that cause the most confusing bugs. Signatures are simplified for reading; the source and the specification are authoritative.</p>
+	<div class="article-meta">
+		<span>Source: packages/durable</span>
+		<span>Commit 73f8de80b</span>
+		<span>Experimental API</span>
+	</div>
+
+	<div class="ref-grid">
+		<nav class="ref-nav" aria-label="Reference sections">
+			<a href="#imports">Imports</a>
+			<a href="#harness">Harness</a>
+			<a href="#conversation">Conversation</a>
+			<a href="#submission">Submission</a>
+			<a href="#task">Task</a>
+			<a href="#document">Document</a>
+			<a href="#extension">Extension / tool</a>
+			<a href="#storage">Storage / env</a>
+			<a href="#cheat">Status cheat sheet</a>
+			<a href="#changes">Recent additions</a>
+			<a href="#glossary">Glossary</a>
+			<a href="#footguns">Footguns</a>
+		</nav>
+
+		<div>
+			<section id="imports">
+				<h2>Imports</h2>
+				<div class="code-tabs">
+					<div class="tabbar" role="tablist">
+						<button role="tab" aria-selected="true">root</button>
+						<button role="tab" aria-selected="false">subpaths</button>
+						<button role="tab" aria-selected="false">peer packages</button>
+					</div>
+					<div class="tabpanel active">
+						<div class="code-card">
+							<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">@earendil-works/pi-durable</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import {
+	Harness,
+	createRegistry,
+	createSession,
+	defineDoc,
+	defineDocFamily,
+	defineEntry,
+	defineExtension,
+	defineTask,
+	defineTool,
+	hook,
+	section,
+	wrapSection,
+	wrapTool,
+	configure,
+
+	// entries
+	UserEntry,
+	AssistantEntry,
+	SystemEntry,
+	ToolResultEntry,
+	ResetEntry,
+	CompactionEntry,
+
+	// built-in docs / tasks
+	AgentDoc,
+	LiveDoc,
+	InboxDoc,
+	UsageDoc,
+	ProviderDoc,
+	GenerationTask,
+	ToolTask,
+	CompactionTask,
+
+	// errors
+	ConversationBusy,
+	ReadAfterWrite,
+	SessionFailed,
+	StorageRequestError,
+
+	// storage / observation
+	MemoryStorage,
+	watchEvents,
+	DURABLE_TELEMETRY_SCHEMA,
+} from "@earendil-works/pi-durable";</code></pre>
+						</div>
+					</div>
+					<div class="tabpanel">
+						<div class="code-card">
+							<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">subpath exports</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
+import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { CodingTools, createBashTool, createReadTool } from "@earendil-works/pi-durable/tools";
+import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
+import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
+import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import { registerStorageConformance } from "@earendil-works/pi-durable/testing";</code></pre>
+						</div>
+					</div>
+					<div class="tabpanel">
+						<div class="code-card">
+							<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">peer packages</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { Type } from "@earendil-works/pi-ai";
+import { CodemodeSandbox } from "@earendil-works/pi-codemode";</code></pre>
+						</div>
+					</div>
+				</div>
+			</section>
+
+			<section id="harness">
+				<h2>Harness</h2>
+				<p class="small">A Harness extends a Session with the scheduler, registry, models, and built-in tasks. Every async call takes a Chord <code>Context</code>.</p>
+				<div class="api-sig"><b>Harness.open</b>(storage, options, context): <span class="ret">Promise&lt;Harness&gt;</span></div>
+				<div class="api-sig"><b>harness.root</b>(context, options?): <span class="ret">Promise&lt;Conversation&gt;</span></div>
+				<div class="api-sig"><b>harness.conversation</b>(id, context): <span class="ret">Promise&lt;Conversation | undefined&gt;</span></div>
+				<div class="api-sig"><b>harness.createConversation</b>(&#123; ownership, agent?, init? &#125;, context): <span class="ret">Promise&lt;Conversation&gt;</span></div>
+				<div class="api-sig"><b>harness.resume</b>(): <span class="ret">void</span> &nbsp;·&nbsp; <b>harness.wake</b>(): <span class="ret">Wake</span></div>
+				<div class="api-sig"><b>harness.inspect</b>(context): <span class="ret">Promise&lt;HarnessInspection&gt;</span></div>
+				<div class="api-sig"><b>harness.taskGraph</b>(context): <span class="ret">Promise&lt;AttachedReplicatedState&lt;TaskGraph&gt;&gt;</span></div>
+				<div class="api-sig"><b>harness.watchTaskGraph</b>(context): <span class="ret">Promise&lt;TaskGraphWatch&gt;</span></div>
+				<div class="api-sig"><b>harness.getTask</b>(id, context): <span class="ret">Promise&lt;TaskRecord | undefined&gt;</span></div>
+				<div class="api-sig"><b>harness.waitForTask</b>(id, context): <span class="ret">Promise&lt;SettledTask&lt;R&gt;&gt;</span></div>
+				<div class="api-sig"><b>harness.abortTask</b>(id, context): <span class="ret">Promise&lt;"marked" | "terminal"&gt;</span></div>
+				<div class="api-sig"><b>harness.retryTask</b>(id, context): <span class="ret">Promise&lt;void&gt;</span></div>
+				<div class="api-sig"><b>harness.submission</b>(id, context): <span class="ret">Promise&lt;Submission | undefined&gt;</span></div>
+				<div class="api-sig"><b>harness.abortSubmission</b>(id, context, conversationId?): <span class="ret">Promise&lt;"aborted" | "already_placed" | "settled" | "not_found"&gt;</span></div>
+				<div class="api-sig"><b>harness.waitForIdle</b>(context): <span class="ret">Promise&lt;void&gt;</span></div>
+				<div class="api-sig"><b>harness.usage</b>(context): <span class="ret">Promise&lt;UsageState&gt;</span></div>
+				<div class="api-sig"><b>harness.snapshot</b> / <b>snapshotAsOf</b> / <b>documentState</b> / <b>watchDoc</b></div>
+				<div class="api-sig"><b>harness.close</b>(context): <span class="ret">Promise&lt;void&gt;</span> &nbsp;·&nbsp; <b>harness.closed</b>: <span class="ret">Promise&lt;SessionEnd&gt;</span></div>
+
+				<h3>HarnessOptions</h3>
+				<div class="api-sig">&#123; telemetry?, models, registry, settings?, env?, conversationCreated?, now?, setTimer?, onWake?, onReport? &#125;</div>
+				<p class="small"><code>models</code> and <code>settings</code> may be functions returning the current value. <code>now</code> and <code>setTimer</code> are the single clock/timer seam for the Session, scheduler, and tasks.</p>
+			</section>
+
+			<section id="conversation">
+				<h2>Conversation</h2>
+				<div class="api-sig"><b>conversation.id</b>: <span class="ret">ConversationId</span></div>
+				<div class="api-sig"><b>conversation.submit</b>(draft, context): <span class="ret">Promise&lt;Submission&gt;</span></div>
+				<div class="api-sig"><b>conversation.commit</b>&lt;T&gt;(change, context): <span class="ret">Promise&lt;T&gt;</span></div>
+				<div class="api-sig"><b>conversation.entries</b>(query, limit, cursor, context): <span class="ret">Promise&lt;Page&lt;EntryRecord&gt;&gt;</span></div>
+				<div class="api-sig"><b>conversation.context</b>(context, &#123; at? &#125;?): <span class="ret">Promise&lt;ContextView&gt;</span></div>
+				<div class="api-sig"><b>conversation.reset</b>(handoff | undefined, context): <span class="ret">Promise&lt;void&gt;</span></div>
+				<div class="api-sig"><b>conversation.compact</b>(instructions | undefined, context): <span class="ret">Promise&lt;TaskId&lt;CompactionResult&gt;&gt;</span></div>
+				<div class="api-sig"><b>conversation.fork</b>(at, options, context): <span class="ret">Promise&lt;Conversation&gt;</span></div>
+				<div class="api-sig"><b>conversation.configure</b>(change, context): <span class="ret">Promise&lt;void&gt;</span></div>
+				<div class="api-sig"><b>conversation.agent</b>(context): <span class="ret">Promise&lt;Agent&gt;</span></div>
+				<div class="api-sig"><b>conversation.abort</b>(context, &#123; background? &#125;?): <span class="ret">Promise&lt;void&gt;</span></div>
+				<div class="api-sig"><b>conversation.waitForIdle</b>(context): <span class="ret">Promise&lt;void&gt;</span></div>
+				<div class="api-sig"><b>conversation.viewState</b>(context) / <b>watch</b>(context)</div>
+				<p class="small"><code>entries()</code> is the fork-aware stored history. <code>context().entries</code> is the active transcript; <code>context().messages</code> is the model context. Do not feed the former to a provider.</p>
+			</section>
+
+			<section id="submission">
+				<h2>Submission</h2>
+				<div class="api-sig"><b>submission.id</b>: <span class="ret">SubmissionId</span></div>
+				<div class="api-sig"><b>submission.status</b>(context): <span class="ret">Promise&lt;SubmissionRecord&gt;</span></div>
+				<div class="api-sig"><b>submission.wait</b>(context): <span class="ret">Promise&lt;SettledSubmissionRecord&gt;</span></div>
+				<div class="api-sig"><b>submission.abort</b>(context): <span class="ret">Promise&lt;"aborted" | "already_placed" | "settled"&gt;</span></div>
+
+				<h3>Draft</h3>
+				<div class="api-sig">&#123; type: "input", content, whenBusy?: "steer" | "followUp" | "reject", entry?: &#123; kind, data? &#125;, requestId? &#125;</div>
+				<div class="api-sig">&#123; type: "write", entry: EntryDraft, requestId? &#125;</div>
+				<p class="small">An input’s <code>answer</code> is an <code>EntryId</code>, not a message. A write’s <code>entry</code> is the written entry ID.</p>
+			</section>
+
+			<section id="task">
+				<h2>Task</h2>
+				<div class="api-sig"><b>defineTask</b>&lt;I, S, R, H&gt;(definition): <span class="ret">Task&lt;I, S, R, H&gt;</span></div>
+				<div class="api-sig">definition: &#123; name, version, initial, phases, abort, migrate?, hooks? &#125;</div>
+				<div class="api-sig"><b>tx.createTask</b>(task, input, options): <span class="ret">Promise&lt;TaskId&lt;R&gt;&gt;</span></div>
+				<div class="api-sig">options: &#123; ownership: &#123; kind: "conversation" &#125; | &#123; kind: "task", taskId &#125;, conversationId?, background?, abandonOnRestart?, trace?, links? &#125;</div>
+
+				<h3>TaskRuntime</h3>
+				<div class="api-sig"><b>commit</b>(change, context): <span class="ret">Promise&lt;void&gt;</span></div>
+				<div class="api-sig"><b>memo</b>(name, context) / <b>memo</b>(name, candidate, context): <span class="ret">Promise&lt;T | undefined&gt; / Promise&lt;T&gt;</span></div>
+				<div class="api-sig"><b>sleepUntil</b>(until, checkpoint, context): <span class="ret">Promise&lt;void&gt;</span></div>
+				<div class="api-sig"><b>setTimer</b>(callback, delayMs): <span class="ret">() =&gt; void</span> &nbsp;·&nbsp; <b>now</b>(): <span class="ret">number</span></div>
+				<div class="api-sig"><b>outcomes</b>(ids, context) / <b>waitForTask</b>(id, context) / <b>abortOwned</b>(id, context) / <b>ownedTasks</b>(context)</div>
+				<div class="api-sig"><b>conversation</b>(id, context) / <b>env</b>(context) / <b>agent</b>(context) / <b>report</b>(error, from?)</div>
+				<div class="api-sig"><b>entry</b>(id, context) / <b>context</b>(conversationId, context, &#123; at? &#125;?)</div>
+				<p class="small">The callback may return <code>&#123; status: "running", checkpoint &#125;</code>, <code>&#123; status: "waiting", checkpoint, on, policy &#125;</code>, <code>&#123; status: "sleeping", until, checkpoint &#125;</code>, <code>&#123; status: "terminal", outcome &#125;</code>, or <code>undefined</code>.</p>
+
+				<h3>States and outcomes</h3>
+				<div class="api-sig">status: <span class="ret">"pending" | "running" | "waiting" | "sleeping" | "completing" | "terminal"</span></div>
+				<div class="api-sig">outcome: <span class="ret">"completed" | "failed" | "aborted" | "faulted" | "orphaned"</span></div>
+				<div class="api-sig">blocked reason: <span class="ret">"missing_task" | "task_too_old" | "migration_failed" | "restart_limit"</span></div>
+			</section>
+
+			<section id="document">
+				<h2>Document</h2>
+				<div class="api-sig"><b>defineDoc</b>&lt;T&gt;(&#123; kind, version, scope, history?, fork?, initial, migrate?, checkpointWhen &#125;)</div>
+				<div class="api-sig"><b>defineDocFamily</b>&lt;T, I&gt;(&#123; ..., family: true, initial(seed) &#125;)</div>
+				<div class="api-sig"><b>tx.doc</b>(token, ...scope, context?) — creates on first use</div>
+				<div class="api-sig"><b>harness.snapshot</b>(token, ...scope, context) — read; never creates</div>
+				<div class="api-sig"><b>harness.snapshotAsOf</b>(token, conversationId, at, context) — rewindable only</div>
+				<div class="api-sig"><b>harness.documentState</b>(token, ...scope, context) / <b>watchDoc</b>(...)</div>
+				<p class="small">Scopes: <code>"session"</code>, <code>"conversation"</code>, <code>"task"</code>. History: <code>"latest" | "rewindable"</code>. Fork: <code>"initial" | "current" | "asOf"</code>. <code>checkpointWhen(value, ops, info)</code> is required.</p>
+			</section>
+
+			<section id="extension">
+				<h2>Extension / tool</h2>
+				<div class="api-sig"><b>defineExtension</b>(&#123; name, tools?, sections?, hooks?, wraps?, tasks? &#125;)</div>
+				<div class="api-sig"><b>createRegistry</b>(): <span class="ret">Registry</span> &nbsp;·&nbsp; <b>install</b>(ext) / <b>uninstall</b>(ext) / <b>snapshot</b>()</div>
+				<div class="api-sig"><b>defineTool</b>(&#123; name, description, parameters, execute, replay?, callers?, deferred?, structuredOutputSchema?, outputLimits?, executionMode? &#125;)</div>
+				<div class="api-sig"><b>section</b>(key, render, &#123; tag? &#125;) &nbsp;·&nbsp; <b>hook</b>(Task, handlers) &nbsp;·&nbsp; <b>wrapTool</b> / <b>wrapSection</b></div>
+				<div class="api-sig"><b>configure</b>(tx, conversationId, change) &nbsp;·&nbsp; <b>conversation.configure</b>(change, context)</div>
+
+				<h3>Tool result</h3>
+				<div class="api-sig">&#123; output?, structuredOutput?, isError?, details?, diagnostics?, usage?, control? &#125;</div>
+				<div class="api-sig">control: &#123; terminate?: boolean, handoff?: string, addTools?: readonly string[] &#125;</div>
+
+				<h3>ToolExecutionApi</h3>
+				<div class="api-sig"><b>output</b>(chunk, skipped?) / <b>retainedOutput</b>() / <b>diagnostic</b>(d) / <b>details</b>(value, context)</div>
+				<div class="api-sig"><b>commit</b>(change, context) / <b>memo</b>(...) / <b>createTask</b>(...) / <b>waitForTask</b>(id, context)</div>
+				<div class="api-sig"><b>executeTool</b>(name, args, context, &#123; key?, progress? &#125;)</div>
+				<div class="api-sig"><b>snapshot</b> / <b>snapshotAsOf</b> &nbsp;·&nbsp; <b>conversation</b>(id, context) &nbsp;·&nbsp; <b>agent</b>(context) &nbsp;·&nbsp; <b>env</b> &nbsp;·&nbsp; <b>models</b> &nbsp;·&nbsp; <b>now</b>()</div>
+			</section>
+
+			<section id="storage">
+				<h2>Storage / env</h2>
+				<div class="api-sig"><b>MemoryStorage</b> &nbsp;·&nbsp; <b>openNodeSqliteStorage</b>(path, &#123; prefix? &#125;?) &nbsp;·&nbsp; <b>openNodeJsonlStorage</b>(dir, context, &#123; fsync? &#125;?)</div>
+				<div class="api-sig"><b>openDurableObjectSqliteStorage</b>(state.storage, &#123; prefix? &#125;?) &nbsp;·&nbsp; <b>SqliteStorage.open</b>(database, options)</div>
+				<div class="api-sig"><b>NodeExecutionEnv</b>(&#123; cwd, shellPath?, shellEnv?, watch? &#125;) &nbsp;·&nbsp; <b>createCodingTools</b>(&#123; images? &#125;)</div>
+				<div class="api-sig"><b>registerStorageConformance</b>(runner, name, open) &nbsp;·&nbsp; <b>registerEnvConformance</b>(...)</div>
+				<div class="api-sig"><b>DURABLE_TELEMETRY_SCHEMA</b> &nbsp;·&nbsp; <b>HarnessOptions.telemetry</b></div>
+			</section>
+
+			<section id="cheat">
+				<h2>Status cheat sheet</h2>
+
+				<h3>Task</h3>
+				<div class="table-wrap tbl-tight">
+					<table>
+						<thead><tr><th>Status</th><th>Holds invocation</th><th>Ended by</th></tr></thead>
+						<tbody>
+							<tr><td><code>pending</code></td><td>No</td><td>Reservation, or blocked</td></tr>
+							<tr><td><code>running</code></td><td>Yes</td><td>Checkpoint / wait / sleep / terminal / fault</td></tr>
+							<tr><td><code>waiting</code></td><td>No</td><td><code>on</code> tasks terminal</td></tr>
+							<tr><td><code>sleeping</code></td><td>No</td><td>Clock reaches <code>until</code></td></tr>
+							<tr><td><code>completing</code></td><td>No</td><td>Ordinary owned work drains</td></tr>
+							<tr><td><code>terminal</code></td><td>No</td><td>—</td></tr>
+						</tbody>
+					</table>
+				</div>
+
+				<h3>Submission</h3>
+				<div class="table-wrap tbl-tight">
+					<table>
+						<thead><tr><th>Type</th><th>Statuses</th></tr></thead>
+						<tbody>
+							<tr><td><code>input</code></td><td><code>queued → placed → done</code> / <code>unanswered</code></td></tr>
+							<tr><td><code>write</code></td><td><code>queued → done</code> / <code>unanswered</code></td></tr>
+						</tbody>
+					</table>
+				</div>
+
+				<h3>Entry</h3>
+				<div class="table-wrap tbl-tight">
+					<table>
+						<thead><tr><th>Kind</th><th>Meaning</th></tr></thead>
+						<tbody>
+							<tr><td><code>pi.user</code></td><td>Placed input</td></tr>
+							<tr><td><code>pi.assistant</code></td><td>Model response, any stop reason</td></tr>
+							<tr><td><code>pi.tool-result</code></td><td>Tool result plus diagnostics</td></tr>
+							<tr><td><code>pi.system</code></td><td>Positional prompt/tool patch</td></tr>
+							<tr><td><code>pi.reset</code></td><td>New context head</td></tr>
+							<tr><td><code>pi.compaction</code></td><td>Summary + <code>head: firstKept</code></td></tr>
+						</tbody>
+					</table>
+				</div>
+
+				<h3>Reports</h3>
+				<div class="table-wrap tbl-tight">
+					<table>
+						<thead><tr><th>Type</th><th>Scope</th></tr></thead>
+						<tbody>
+							<tr><td><code>session_failed</code></td><td>Harness</td></tr>
+							<tr><td><code>task_faulted</code> / <code>task_parked</code> / <code>task_outdated</code> / <code>task_error</code></td><td>Task</td></tr>
+							<tr><td><code>migration_failed</code></td><td>Task definition</td></tr>
+							<tr><td><code>extension_error</code></td><td>Hook/section/tool</td></tr>
+							<tr><td><code>host_error</code></td><td>Host callback</td></tr>
+							<tr><td><code>listener_error</code></td><td>Commit/watch listener</td></tr>
+						</tbody>
+					</table>
+				</div>
+			</section>
+
+			<section id="changes">
+				<h2>Recent additions to watch for</h2>
+				<p class="small">The 1.3-era tree includes several changes that materially affect how you design a host. Some are post-1.3.0 (sleeps, <code>wake()</code>, crash-loop guard, telemetry, required <code>checkpointWhen</code>); check your installed version against the changelog. Each is covered in the tutorial; this is the quick index.</p>
+				<div class="table-wrap">
+					<table>
+						<thead><tr><th>Feature</th><th>Why it matters</th><th>Chapter</th></tr></thead>
+						<tbody>
+							<tr><td>Durable sleeps</td><td>A task ends its phase asleep; it holds no invocation and survives restart. <code>sleepUntil()</code> and <code>setTimer()</code> replace sleeping inside a phase.</td><td>06, 13</td></tr>
+							<tr><td><code>wake()</code> / <code>onWake</code></td><td>A host can hibernate and wake on an alarm. The Harness keeps no timer for sleeps when <code>onWake</code> is set.</td><td>13</td></tr>
+							<tr><td>Crash-loop guard</td><td>Consecutive cut-offs are counted; at <code>restartLimit</code> the task parks instead of crashing forever. <code>retryTask()</code> runs it again.</td><td>07, 14</td></tr>
+							<tr><td>Typed <code>onReport</code> info</td><td><code>session_failed</code>, <code>task_faulted</code>, <code>task_parked</code>, <code>migration_failed</code>, <code>task_outdated</code>, <code>extension_error</code>, <code>host_error</code>, <code>listener_error</code>.</td><td>07, 14</td></tr>
+							<tr><td><code>afterFailedRun</code></td><td>Choose whether queued inputs stay, continue, or are withdrawn after a model failure.</td><td>08</td></tr>
+							<tr><td><code>compaction.modelOverrides</code></td><td>Different thresholds per exact <code>provider/modelId</code>, so one Harness can serve 32k and 1M windows.</td><td>11</td></tr>
+							<tr><td>Task graph blocked reasons</td><td><code>missing_task</code>, <code>task_too_old</code>, <code>migration_failed</code>, <code>restart_limit</code>; registry changes can unblock.</td><td>07</td></tr>
+							<tr><td>Required <code>checkpointWhen</code></td><td>Every document definition chooses its base policy explicitly; there is no default.</td><td>05</td></tr>
+							<tr><td>Telemetry schema</td><td>Content-free submit/phase spans, events, metrics, and trace propagation.</td><td>13</td></tr>
+							<tr><td>Nested calls + structured output</td><td>A tool calls another as its own durable task; programs read <code>structuredOutput</code>.</td><td>09, 10</td></tr>
+							<tr><td>Deferred tools + <code>tool_search</code></td><td>Keep large tool catalogs out of the prompt until the model searches for them.</td><td>09</td></tr>
+							<tr><td>Code mode <code>models.*</code></td><td>Catalog lookups plus durable classify/generateImages nested calls.</td><td>10</td></tr>
+						</tbody>
+					</table>
+				</div>
+			</section>
+
+			<section id="glossary">
+				<h2>Glossary</h2>
+				<div class="table-wrap">
+					<table>
+						<thead><tr><th>Term</th><th>Meaning</th></tr></thead>
+						<tbody>
+							<tr><td><strong>Harness</strong></td><td>A Session plus scheduler, registry, models, conversation handles, and built-in tasks.</td></tr>
+							<tr><td><strong>Session</strong></td><td>The commit kernel over one storage; records, documents, observation. No task runner.</td></tr>
+							<tr><td><strong>Commit</strong></td><td>One atomic write set. Either all record/document changes land or none do.</td></tr>
+							<tr><td><strong>Entry</strong></td><td>An immutable transcript record with separate model and app channels.</td></tr>
+							<tr><td><strong>Head</strong></td><td>A pointer that starts a new active context; does not delete history.</td></tr>
+							<tr><td><strong>Document</strong></td><td>Typed mutable JSON with a definition, scope, history, fork rule, and checkpoint policy.</td></tr>
+							<tr><td><strong>Task</strong></td><td>A durable state machine with a checkpoint, owner, abort handler, and terminal receipt.</td></tr>
+							<tr><td><strong>Checkpoint</strong></td><td>The durable state a task resumes from; includes a <code>phase</code>.</td></tr>
+							<tr><td><strong>Effect sandwich</strong></td><td>Save intent → do the effect → save the outcome.</td></tr>
+							<tr><td><strong>Memo</strong></td><td>A small first-writer-wins value attached to a live task.</td></tr>
+							<tr><td><strong>Submission</strong></td><td>An admitted input or write with a durable lifecycle.</td></tr>
+							<tr><td><strong>Run / turn</strong></td><td>A run is the turns from an input to its answer; a turn is one model response plus tools.</td></tr>
+							<tr><td><strong>Compaction</strong></td><td>A task that summarizes older entries and writes a summary entry with a new head.</td></tr>
+							<tr><td><strong>Replay-safe</strong></td><td>A tool whose <code>execute()</code> may rerun after a crash because its effect is idempotent.</td></tr>
+							<tr><td><strong>Parked</strong></td><td>A task blocked by <code>restart_limit</code> after repeated crash cut-offs; <code>retryTask()</code> runs it again.</td></tr>
+							<tr><td><strong>Orphaned</strong></td><td>A task that could not run any handler (missing definition); external effects may still be live.</td></tr>
+							<tr><td><strong>Wake</strong></td><td><code>&#123; active, at? &#125;</code>: whether work can run now, and the earliest sleep deadline.</td></tr>
+						</tbody>
+					</table>
+				</div>
+			</section>
+
+			<section id="footguns">
+				<h2>Footguns</h2>
+				<ol>
+					<li><strong>Feeding <code>entries()</code> to a provider.</strong> Use <code>context().messages</code>. The raw transcript is not the prompt.</li>
+					<li><strong>Reading after a table write inside a commit.</strong> Throws <code>ReadAfterWrite</code>; use the creation method’s return value.</li>
+					<li><strong>Awaiting a model or tool inside a commit callback.</strong> Holds the mutation line; reads can deadlock.</li>
+					<li><strong>Assuming a phase runs once.</strong> It reruns from the top after a crash. Store keys before effects.</li>
+					<li><strong>Sleeping in the middle of a phase.</strong> End the phase asleep; carry state in the checkpoint.</li>
+					<li><strong>Treating a tool result as trusted.</strong> Prompt injection and dangerous capabilities are still your problem.</li>
+					<li><strong>Storing large payloads in task outcomes or documents.</strong> Use entries/files and keep IDs.</li>
+					<li><strong>Forgetting <code>fork</code> semantics.</strong> A branch may inherit credentials or grants; choose <code>"initial"</code> when unsure.</li>
+					<li><strong>Setting <code>restartLimit: Infinity</code> without a breaker.</strong> A poison task will crash forever.</li>
+					<li><strong>Running two processes on one SQLite/JSONL storage.</strong> There is no cross-process lock.</li>
+					<li><strong>Clearing the alarm in <code>alarm()</code> before re-arming.</strong> A crash strands the work.</li>
+					<li><strong>Putting the QuickJS VM in the session Durable Object.</strong> It blocks the object; use a separate sandbox Worker.</li>
+					<li><strong>Putting secrets in documents, prompts, or tool outputs.</strong> They are durable and often visible to the model.</li>
+					<li><strong>Upgrading SQLite without a backup.</strong> The v2 migration is one-way for 1.3.0 and earlier.</li>
+				</ol>
+
+				<div class="callout callout--note">
+					<p class="callout-title">Authoritative sources</p>
+					<p><a href="https://github.com/earendil-works/pi/tree/main/packages/durable" target="_blank" rel="noreferrer">packages/durable</a> · <a href="https://github.com/earendil-works/pi/blob/main/packages/durable/README.md" target="_blank" rel="noreferrer">README</a> · <a href="https://github.com/earendil-works/pi/blob/main/packages/durable/docs/spec.md" target="_blank" rel="noreferrer">spec.md</a> · <a href="https://github.com/earendil-works/pi/blob/main/packages/durable/CHANGELOG.md" target="_blank" rel="noreferrer">CHANGELOG</a></p>
+				</div>
+			</section>
+		</div>
+	</div>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

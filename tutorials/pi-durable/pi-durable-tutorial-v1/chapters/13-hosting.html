@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hosting &amp; Wakeups · Pi Durable</title>
+<meta name="description" content="Host Pi Durable on Node with SQLite or on Cloudflare Durable Objects with alarms, hibernation, environments, and telemetry.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="hosting" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 13 · Ship it</p>
+	<h1>Hosting &amp; wakeups</h1>
+	<p class="lede">The runtime does not care where it runs, but the host owns three things the runtime cannot: storage durability, the clock/timer seam, and the process lifecycle. This chapter wires Node SQLite and a hibernating Cloudflare Durable Object.</p>
+	<div class="article-meta">
+		<span>⏱ 22 min read</span>
+		<span>Level: deployment</span>
+		<span>Interactive alarm lab</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>How to choose and configure a storage backend</li>
+			<li>A production-shaped Node host with graceful shutdown</li>
+			<li>The Cloudflare Durable Object constructor and alarm contract</li>
+			<li>How <code>wake()</code>, <code>onWake</code>, and hibernation fit together</li>
+			<li>How to build environments and wire telemetry</li>
+		</ul>
+	</section>
+
+	<h2 id="storage">Storage backends</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Backend</th><th>Import</th><th>Durability / notes</th></tr></thead>
+			<tbody>
+				<tr><td>Memory</td><td>Package root <code>MemoryStorage</code></td><td>Nothing persists. Tests and ephemeral runs.</td></tr>
+				<tr><td>Node SQLite</td><td><code>@earendil-works/pi-durable/storage/sqlite/node</code></td><td>WAL + <code>synchronous = NORMAL</code>. Commits survive process crashes; newest may be lost on power/host failure.</td></tr>
+				<tr><td>Node JSONL</td><td><code>@earendil-works/pi-durable/storage/jsonl/node</code></td><td>Append-only files; <code>{ fsync: true }</code> flushes before each commit marker. Whole history in memory.</td></tr>
+				<tr><td>Durable Object SQLite</td><td><code>@earendil-works/pi-durable/storage/sqlite/cloudflare</code></td><td>One SQLite-backed DO. Commits are its storage transactions; single-writer by platform.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>SQLite storage can namespace its tables with <code>{ prefix: "pi_" }</code> when sharing a database with host tables. The prefix must be a SQLite identifier and cannot start with <code>sqlite_</code>; a host may reserve more, such as <code>_cf_</code> in Durable Objects. Changing the prefix does not migrate existing data.</p>
+
+	<div class="callout callout--danger">
+		<p class="callout-title">One writer per storage</p>
+		<p>There is no cross-process locking. On Node, run one writer per SQLite file or JSONL directory. On Cloudflare, the Durable Object is the writer. If you need multiple app instances, shard by conversation into separate storages/objects, or put a single writer service in front.</p>
+	</div>
+
+	<h3 id="migration">SQLite schema migration</h3>
+	<p>Opening a SQLite storage migrates it to schema version 2 automatically, rebuilding the task table. A migrated database cannot be opened by 1.3.0 or earlier, so a deployment cannot roll back past this release. Back up the file before the first upgraded open. JSONL needs no migration, but 1.3.0 or earlier never resumes a sleeping task it finds.</p>
+
+	<h2 id="node">A Node host</h2>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">host.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+
+const ctx = BACKGROUND_CONTEXT;
+const models = createModels();
+models.setProvider(openaiProvider());
+
+const registry = createRegistry();
+// registry.install(...) all extensions before opening.
+
+const storage = await openNodeSqliteStorage("./data/session.sqlite");
+const harness = await Harness.open(storage, { models, registry }, ctx);
+
+const root = await harness.root(ctx, {
+	agent: { model: { provider: "openai", modelId: "gpt-6-sol" } },
+});
+
+harness.resume();
+
+// Reopen on a fatal storage failure, if you want the process to stay up.
+harness.closed.then(async (end) =&gt; {
+	if (end.reason === "failed") {
+		console.error("session failed:", end.error);
+		// process.exit(1) or recreate the Harness in a supervised loop
+	}
+});
+
+const shutdown = async () =&gt; {
+	await harness.close(ctx); // waits for running task code to return
+	process.exit(0);
+};
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
+// ... your HTTP/CLI handler: submit, wait, watch, dispose.</code></pre>
+	</div>
+
+	<p><code>close()</code> seals admission, settles admitted commits, asks running tasks to stop, waits for their code to return, and closes storage. Code that ignores its abort signal delays <code>closed</code>. Dispose views/watches first; a state ended by close keeps its last value and never updates again.</p>
+
+	<h2 id="cloudflare">Cloudflare Durable Objects</h2>
+	<figure class="diagram">
+		<span class="diagram-label">One object per session</span>
+		<div class="flow">
+			<div class="node"><strong>client request</strong><span>submit / watch</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--accent"><strong>Durable Object</strong><span>Harness + SQLite storage</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--violet"><strong>alarm</strong><span>min(heartbeat, earliest sleep)</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--amber"><strong>resume()</strong><span>due sleeps + recovered work</span></div>
+		</div>
+		<figcaption>The platform provides the single writer and the alarm. The Harness provides the scheduler and storage contract. With <code>onWake</code>, it does not keep a timer that would prevent hibernation.</figcaption>
+	</figure>
+
+	<p>A Durable Object is a natural host for one Session: one writer, durable SQLite, and hibernation. The hard part is the alarm contract. There are five ordered obligations in the constructor:</p>
+
+	<ol>
+		<li><strong>Arm a fallback alarm before anything can throw.</strong> A DO whose start throws is restarted only if an alarm exists.</li>
+		<li><strong>Build models and install extensions</strong> inside <code>blockConcurrencyWhile</code>, before opening the Harness.</li>
+		<li><strong>Open the Harness</strong> with <code>onWake</code> wired to your alarm writer.</li>
+		<li><strong>Arm from <code>harness.wake()</code></strong> before <code>resume()</code> can run anything.</li>
+		<li><strong>Call <code>resume()</code></strong> to run work a lost instance left and any due sleeps.</li>
+	</ol>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">session.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Harness, type Wake } from "@earendil-works/pi-durable";
+import { openDurableObjectSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/cloudflare";
+
+const ctx = BACKGROUND_CONTEXT;
+const HEARTBEAT_MS = 60_000;
+
+export class Session extends DurableObject&lt;Env&gt; {
+	#harness!: Harness;
+
+	constructor(state: DurableObjectState, env: Env) {
+		super(state, env);
+
+		void state.blockConcurrencyWhile(async () =&gt; {
+			// 1. A fallback before anything can throw.
+			const fallback = Date.now() + HEARTBEAT_MS;
+			const current = await state.storage.getAlarm();
+			if (current === null || current &gt; fallback) {
+				await state.storage.setAlarm(fallback);
+			}
+
+			// 2. Models + extensions are installed before open.
+			const storage = await openDurableObjectSqliteStorage(state.storage);
+			const onWake = (wake: Wake) =&gt; {
+				// A failed alarm write resets the object; it arms again on start.
+				void this.#arm(wake).catch(() =&gt; state.abort("Alarm write failed"));
+			};
+
+			this.#harness = await Harness.open(storage, {
+				models,
+				registry,
+				onWake,
+			}, ctx);
+
+			// 4. Arm before resume() runs anything.
+			await this.#arm(this.#harness.wake());
+			// 5. Work a lost instance left, and due sleeps.
+			this.#harness.resume();
+		});
+	}
+
+	override async alarm(): Promise&lt;void&gt; {
+		// Re-arm first: crashing after clearing the alarm strands work.
+		await this.#arm({ ...this.#harness.wake(), active: true });
+		this.#harness.resume(); // due sleeps + orphaned work
+	}
+
+	async submit(text: string, requestId: string): Promise&lt;void&gt; {
+		// Arm before any call that can start work.
+		await this.#arm({ ...this.#harness.wake(), active: true });
+		const root = await this.#harness.root(ctx);
+		await root.submit({ type: "input", content: text, requestId }, ctx);
+	}
+
+	async #arm(wake: Wake): Promise&lt;void&gt; {
+		// A recovery heartbeat while work runs, never later than the earliest sleep.
+		const heartbeat = wake.active ? Date.now() + HEARTBEAT_MS : undefined;
+		const at = heartbeat === undefined || wake.at === undefined
+			? (heartbeat ?? wake.at)
+			: Math.min(heartbeat, wake.at);
+		if (at === undefined) await this.ctx.storage.deleteAlarm();
+		else await this.ctx.storage.setAlarm(at);
+	}
+}</code></pre>
+	</div>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">Arm before work, not after</p>
+		<p><code>onWake</code> runs after the commit that changed <code>wake()</code>. That is too late if the object dies in between. Call <code>#arm()</code> before <code>submit</code>, <code>compact</code>, <code>abortTask</code>, <code>Conversation.abort</code>, and registry changes. An early alarm is harmless; a missing one strands the work.</p>
+	</div>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">Version check</p>
+		<p><code>wake()</code>, <code>onWake</code>, and hibernation-aware sleep timers are part of the current source tree at this guide’s commit, not the published 1.3.0 package. The constructor shape and alarm discipline are the same; check that your installed version exposes <code>Harness.wake</code> before relying on it.</p>
+	</div>
+
+	<h2 id="wake">What <code>wake()</code> means</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+			<tbody>
+				<tr><td><code>active</code></td><td>Some task can run now or is running: a non-blocked pending task, a running invocation, a waiting task whose dependencies settled, a due sleep, or an abort-marked task whose work drained.</td></tr>
+				<tr><td><code>at</code></td><td>The earliest sleep deadline not yet due, on the Harness clock.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>Blocked tasks, <code>completing</code> tasks, and waits on live work do not make <code>active</code> true; the work they wait for does. <code>wake()</code> answers while scheduling is paused, so a diagnostics panel can read it without starting work. With <code>onWake</code>, the Harness keeps <strong>no timer</strong> for sleeps, so a Durable Object can hibernate until the alarm.</p>
+
+	<h2 id="lab">Lab: arm, hibernate, wake</h2>
+	<p>Submit work, sleep, evict the instance, and fire the alarm. The rule to watch: arm before work, re-arm before resuming, and never delete an alarm while work is still reachable.</p>
+
+	<div data-demo="wake"></div>
+
+	<h2 id="timers">Timers and hibernation</h2>
+	<p>The Session, scheduler, and tasks take their timers from <code>HarnessOptions.setTimer</code> (default <code>setTimeout</code>) and their time from <code>now</code> (default <code>Date.now</code>). Pass both to run on a fake clock in tests. The Node environment, file watcher, and image worker keep their own timers.</p>
+	<p>In Workers, the default <code>setTimer</code> declines background timers — the ones that only free memory, such as document eviction and context retention. A pending timer keeps a DO from hibernating or being evicted, even an unreferenced one, and <code>nodejs_compat</code>’s <code>unref()</code> does not help. Declining them costs memory, not correctness; memory is freed at later commits. Foreground timers must fire; one the host throws on or declines falls back to <code>setTimeout</code> and is reported once.</p>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">One clock per storage</p>
+		<p>Sleep deadlines are stored on the Harness clock. Every process that opens the same storage must use the same clock. Do not shift <code>now</code> per instance in production; that is a test device.</p>
+	</div>
+
+	<h2 id="env">Execution environments</h2>
+	<p>An <code>ExecutionEnv</code> is how tools reach files and processes. <code>env</code> is a function called for each tool call, section render, and <code>runtime.env()</code>. It receives the conversation ID, the current <code>cwd</code>, and committed reads, so one function can serve a directory per conversation or a container per conversation.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">env.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+
+const env = ({ cwd }: { cwd?: string }) =&gt;
+	new NodeExecutionEnv({ cwd: cwd ?? process.cwd() });
+
+const harness = await Harness.open(storage, { models, registry, env }, ctx);</code></pre>
+	</div>
+
+	<p>A fresh environment per call is fine. <code>edit</code> and <code>write</code> serialize changes to one file by the environment’s <code>id</code> and path, so a custom environment must set <code>id</code> such that equal IDs see the same files at the same paths — one ID per container, for example. A throw from <code>env</code> becomes the call’s error result. Without an environment, the built-in tools fail with an error result.</p>
+
+	<p>The optional <code>listFiles()</code> returns a bounded, gitignore-aware tree listing. Node’s <code>NodeExecutionEnv</code> does not implement it; pi-env’s remote/local environments do, and callers fall back to their own walk when it is missing or fails <code>not_supported</code>. Custom environments can validate themselves with <code>registerEnvConformance()</code> from <code>@earendil-works/pi-durable/testing</code>.</p>
+
+	<h2 id="telemetry">Telemetry</h2>
+	<p><code>HarnessOptions.telemetry</code> accepts a host-owned <code>TelemetryContext</code> from <code>@earendil-works/pi-telemetry</code>. One adapter configures spans, events, and metrics. <code>DURABLE_TELEMETRY_SCHEMA</code> documents the typed contract.</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Signal</th><th>What it records</th></tr></thead>
+			<tbody>
+				<tr><td><code>pi.durable.submit</code> span</td><td>Public admission and its commit. Inputs start a new root trace; writes are children of the caller.</td></tr>
+				<tr><td><code>pi.durable.phase</code> span</td><td>One task phase invocation, decision commit included. Attributes identify task, phase, attempt, <code>resumed</code>, and outcome.</td></tr>
+				<tr><td><code>pi.durable.entry</code> / <code>submission</code> / <code>checkpoint</code> / <code>replay</code> / <code>report</code></td><td>Events for committed records, running checkpoints, nested replay, and reports.</td></tr>
+				<tr><td><code>pi.durable.phase.duration</code> / <code>tasks.active</code> / <code>reports</code></td><td>Metrics by task/phase/outcome, live task counts, and report counts by type.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>Attributes contain IDs and control metadata, never messages, arguments, or results. Diagnostics may contain caller content and are truncated to 500 characters. Telemetry is diagnostics, not durable state: never store a <code>TelemetryContext</code>, span, or backend trace object in a record. A propagation carrier may be stored as correlation data; <code>TaskOptions.trace</code> inherits, overrides, or uses <code>"root"</code>.</p>
+
+	<h2 id="checklist">Deployment checklist</h2>
+	<div class="objectives">
+		<h2>Before you ship</h2>
+		<ul>
+			<li>Pin exact versions; read the changelog before upgrading.</li>
+			<li>One writer per storage; back up SQLite before the v2 migration.</li>
+			<li>Install extensions before opening the Harness.</li>
+			<li>Configure <code>env</code>; test tools against a real directory.</li>
+			<li>Set <code>restartLimit</code> and surface parked tasks.</li>
+			<li>Wire <code>onReport</code> and <code>harness.closed</code>.</li>
+			<li>On DO: fallback alarm, arm before work, re-arm in <code>alarm()</code>.</li>
+			<li>Test eviction/hibernation, not just a clean restart.</li>
+			<li>Keep code-mode VMs out of the session DO on Cloudflare.</li>
+			<li>Run the conformance suites for custom storage/env.</li>
+		</ul>
+	</div>
+
+	<h2 id="next">Next: production operations</h2>
+	<p>Hosting is the mechanical part. Chapter 14 is the operational part: error policy, reports, parked tasks, retention, testing, security, and the failures you will actually see at 3 a.m.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. Why is the fallback alarm set before <code>Harness.open()</code>?</legend>
+			<label><input type="radio" name="q1" value="a"> To make the constructor faster.</label>
+			<label><input type="radio" name="q1" value="b"> A DO whose start throws is restarted by the platform only if an alarm exists.</label>
+			<label><input type="radio" name="q1" value="c"> Because alarms cannot be set after open.</label>
+			<p class="quiz-explain">Opening can fail during reconciliation. The fallback guarantees the object is started again so it can arm properly.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. With <code>onWake</code>, what does the Harness do about sleep timers?</legend>
+			<label><input type="radio" name="q2" value="a"> It keeps a <code>setTimeout</code> for every sleep.</label>
+			<label><input type="radio" name="q2" value="b"> It polls every second.</label>
+			<label><input type="radio" name="q2" value="c"> It arms no timer for sleeps; the host arms its alarm and calls <code>resume()</code>.</label>
+			<p class="quiz-explain">The host owns the wakeup. <code>wake()</code> tells it whether work is active and the earliest sleep.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. What should <code>alarm()</code> do first?</legend>
+			<label><input type="radio" name="q3" value="a"> Re-arm the alarm, then call <code>resume()</code>.</label>
+			<label><input type="radio" name="q3" value="b"> Delete the alarm, then resume.</label>
+			<label><input type="radio" name="q3" value="c"> Close the Harness.</label>
+			<p class="quiz-explain">A DO has one alarm. Crashing after clearing it strands work, so re-arm before doing anything else.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>4. Which telemetry statement is true?</legend>
+			<label><input type="radio" name="q4" value="a"> Spans record full prompts and tool arguments for debugging.</label>
+			<label><input type="radio" name="q4" value="b"> Attributes contain IDs and control metadata, never message content or arguments.</label>
+			<label><input type="radio" name="q4" value="c"> Telemetry objects are stored in task records for replay.</label>
+			<p class="quiz-explain">The schema is content-free by design; IDs point to the transcript. Never persist telemetry objects.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

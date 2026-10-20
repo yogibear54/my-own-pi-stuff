@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Mental Model · Pi Durable</title>
+<meta name="description" content="Session, Harness, conversation, entry, document, task, and submission — the seven nouns and one write path behind Pi Durable.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="mental-model" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 02 · Foundations</p>
+	<h1>The mental model</h1>
+	<p class="lede">Pi Durable has seven nouns and one write path. If you can hold those in your head, the API becomes predictable: every method either reads committed state, admits durable work, or commits a change atomically.</p>
+	<div class="article-meta">
+		<span>⏱ 14 min read</span>
+		<span>Level: foundations</span>
+		<span>Prerequisite: Chapter 1</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>The difference between a Session and a Harness</li>
+			<li>What a conversation, entry, document, task, and submission are</li>
+			<li>The one commit pipeline every change goes through</li>
+			<li>What is stored, what is code, and what is derived</li>
+			<li>How one answered input becomes entries and tasks</li>
+		</ul>
+	</section>
+
+	<h2 id="seven-nouns">Seven nouns</h2>
+	<p>Start with the vocabulary. The names are deliberately boring; the semantics are where the durability lives.</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Noun</th><th>What it is</th><th>Identity</th><th>Lifetime</th></tr></thead>
+			<tbody>
+				<tr><td><strong>Session</strong></td><td>The commit kernel: one mutation line over one storage, plus record tables, a document cache, and observation.</td><td>One open storage per process</td><td>Until <code>close()</code></td></tr>
+				<tr><td><strong>Harness</strong></td><td>A Session plus scheduler, registry, models, conversation handles, and built-in documents/tasks.</td><td>Same storage</td><td>Until <code>close()</code></td></tr>
+				<tr><td><strong>Conversation</strong></td><td>A transcript scope. The handle holds only an ID.</td><td><code>ConversationId</code></td><td>Durable</td></tr>
+				<tr><td><strong>Entry</strong></td><td>One immutable transcript record, such as a user message or an assistant answer.</td><td><code>EntryId</code></td><td>Durable; append-only</td></tr>
+				<tr><td><strong>Document</strong></td><td>Typed mutable JSON with a definition, tracked by Chord as a base plus deltas.</td><td><code>kind</code> + scope (+ key)</td><td>Durable; can retire and recreate</td></tr>
+				<tr><td><strong>Task</strong></td><td>A durable state machine with a checkpoint, owner, abort handler, and terminal receipt.</td><td><code>TaskId</code></td><td>Durable; live then terminal</td></tr>
+				<tr><td><strong>Submission</strong></td><td>An admitted input or write that you can wait on, abort, and reacquire.</td><td><code>SubmissionId</code> (+ <code>requestId</code>)</td><td>Durable; queued → settled</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h3 id="session-vs-harness">Session vs Harness</h3>
+	<p><code>createSession(storage)</code> is the minimal kernel. It can create conversations, append entries, define documents, and persist tasks — but it never runs a task or calls a model. A plain Session has no built-in documents, no scheduler, no registry, and no models.</p>
+	<p><code>Harness.open(storage, options)</code> wraps a Session and adds the agent machinery: the task scheduler, the extension registry, model access, conversation handles, and the built-in tasks. In practice you use a Harness; use a Session when you want the storage kernel without an agent runtime, for tests or custom orchestration.</p>
+
+	<div class="callout callout--note">
+		<p class="callout-title">Rule of thumb</p>
+		<p>If you are asking “who runs this task?”, you need a Harness. If you are asking “how do I store this record atomically?”, a Session is enough.</p>
+	</div>
+
+	<h2 id="conversation">A conversation is a transcript, not a chat object</h2>
+	<p>A <code>Conversation</code> handle is just an ID plus bound operations. It stores no messages in memory. The durable state is a <code>ConversationRecord</code> (identity, optional parent/fork point, optional task owner) and an append-only list of entries.</p>
+	<p>Entries carry two separate channels:</p>
+	<ul>
+		<li><code>model</code>: the messages the model sees, if any.</li>
+		<li><code>data</code>: the JSON your application sees, if any.</li>
+	</ul>
+	<p>That separation is why a chat message can be shown without being sent to the model, and why a tool result can carry structured diagnostics for the UI without stuffing them into the prompt.</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Built-in entry</th><th>Written by</th><th>Model channel</th><th>Data channel</th></tr></thead>
+			<tbody>
+				<tr><td><code>pi.user</code></td><td>Submission placement</td><td><code>[UserMessage]</code></td><td>—</td></tr>
+				<tr><td><code>pi.assistant</code></td><td>Generation</td><td><code>[AssistantMessage]</code></td><td>—</td></tr>
+				<tr><td><code>pi.tool-result</code></td><td>Tool tasks / generation</td><td><code>[ToolResultMessage]</code></td><td><code>{ diagnostics }</code></td></tr>
+				<tr><td><code>pi.system</code></td><td>Generation prompt/tool delta</td><td><code>[SystemMessage]</code></td><td>—</td></tr>
+				<tr><td><code>pi.reset</code></td><td><code>reset()</code>, handoff control</td><td>Handoff message or none</td><td>—</td></tr>
+				<tr><td><code>pi.compaction</code></td><td>Compaction task</td><td><code>[UserMessage]</code> summary</td><td><code>{ reason }</code></td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>Entries are immutable. A correction is a new entry with a <code>head</code> or an <code>edits</code> instruction; the old entry stays in storage. The model context is a <em>derived view</em> over the active range. We will spend all of Chapter 4 on this.</p>
+
+	<h2 id="documents">A document is typed state beside the transcript</h2>
+	<p>Documents are how application state joins the same commit as the entries it describes. A document definition says its <code>kind</code>, <code>version</code>, <code>scope</code>, <code>history</code>, fork behavior, initial value, and a required <code>checkpointWhen</code> predicate.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">todos.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { defineDoc } from "@earendil-works/pi-durable";
+
+const Todos = defineDoc&lt;{ items: string[] }&gt;({
+	kind: "app.todos",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ items: [] }),
+	checkpointWhen: () => false, // store ordinary changes as deltas
+});</code></pre>
+	</div>
+
+	<p>Pi Durable ships with five conversation-scoped documents you will meet constantly:</p>
+	<div class="table-wrap tbl-tight">
+		<table>
+			<thead><tr><th>Document</th><th>Holds</th></tr></thead>
+			<tbody>
+				<tr><td><code>pi.agent</code></td><td>Model, thinking level, selected extensions/tools, instructions, <code>cwd</code> — as names, never code.</td></tr>
+				<tr><td><code>pi.provider</code></td><td>The provider-facing session UUID, used for prompt-cache affinity.</td></tr>
+				<tr><td><code>pi.live</code></td><td>Running generation, streamed partial, tool slots, nested tools, compactions, compaction failure.</td></tr>
+				<tr><td><code>pi.inbox</code></td><td>Queued inputs and writes while the conversation is busy.</td></tr>
+				<tr><td><code>pi.usage</code></td><td>Token and cost totals per model and per tool.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="tasks">A task is a state machine with a receipt</h2>
+	<p>Generation, tool calls, compaction, and your own business logic are all tasks. A task has:</p>
+	<ul>
+		<li>a registered <strong>kind</strong> and <strong>version</strong> (stored as names, not code);</li>
+		<li>an immutable <strong>input</strong>;</li>
+		<li>an <strong>owner</strong> — its conversation, or another task;</li>
+		<li>a <strong>checkpoint</strong> with a <code>phase</code> and whatever that phase needs;</li>
+		<li>an <strong>abort handler</strong> that must commit a terminal outcome;</li>
+		<li>a terminal <strong>receipt</strong> with an outcome: <code>completed</code>, <code>failed</code>, <code>aborted</code>, <code>faulted</code>, or <code>orphaned</code>.</li>
+	</ul>
+	<p>There are six statuses: <code>pending</code>, <code>running</code>, <code>waiting</code>, <code>sleeping</code>, <code>completing</code>, <code>terminal</code>. A waiting or sleeping task holds no invocation; the process can stop. That is the difference between a durable task and an in-memory coroutine.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">reminder.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const Reminder = defineTask&lt;{ text: string; at: number }, { phase: "wait" } | { phase: "deliver" }, null&gt;({
+	name: "app.reminder",
+	version: 1,
+	initial: () => ({ phase: "wait" }),
+	phases: {
+		wait: (task, runtime, ctx) =&gt;
+			runtime.sleepUntil(task.input.at, { phase: "deliver" }, ctx),
+		deliver: async (task, runtime, ctx) =&gt; {
+			await notify(task.input.text);
+			await runtime.commit(
+				() =&gt; ({ status: "terminal", outcome: { status: "completed", result: null } }),
+				ctx,
+			);
+		},
+	},
+	abort: (_task, runtime, ctx) =&gt;
+		runtime.commit(() =&gt; ({ status: "terminal", outcome: { status: "aborted" } }), ctx),
+});</code></pre>
+	</div>
+
+	<h2 id="submissions">A submission is the host’s handle on admitted work</h2>
+	<p><code>submit()</code> durably admits an input or a passive write and returns a <code>Submission</code>. An input moves through <code>queued → placed → done</code> (with an answer entry) or <code>unanswered</code> (with a reason). A write moves through <code>queued → done</code> or <code>unanswered</code>.</p>
+	<p>The handle is awaitable: <code>wait()</code> resolves when the input is answered or has failed; <code>abort()</code> withdraws a queued submission. After a restart, <code>harness.submission(id)</code> reacquires it. A <code>requestId</code> makes a retry find the original submission instead of admitting a duplicate.</p>
+
+	<figure class="diagram">
+		<span class="diagram-label">One answered input</span>
+		<div class="rail">
+			<div class="rail-step rail-step--entry"><b>submit(input)</b><span>durable admission</span></div>
+			<span class="rail-link"></span>
+			<div class="rail-step"><b>pi.user</b><span>entry</span></div>
+			<span class="rail-link"></span>
+			<div class="rail-step rail-step--task"><b>pi.generation</b><span>task</span></div>
+			<span class="rail-link"></span>
+			<div class="rail-step"><b>pi.system?</b><span>only if prompt/tools changed</span></div>
+			<span class="rail-link"></span>
+			<div class="rail-step"><b>pi.assistant</b><span>answer or tool calls</span></div>
+			<span class="rail-link"></span>
+			<div class="rail-step rail-step--task"><b>pi.tool × n</b><span>owned by generation</span></div>
+			<span class="rail-link"></span>
+			<div class="rail-step rail-step--done"><b>submission done</b><span>answer entry id</span></div>
+		</div>
+		<figcaption>A turn is one model response plus its tool calls. A run is the turns from an input to its final answer. The conversation is busy while a run is active.</figcaption>
+	</figure>
+
+	<h2 id="write-path">The only write path</h2>
+	<p>Every durable change goes through one function. There is no back door, no second write queue, and no “save later” buffer.</p>
+
+	<figure class="diagram">
+		<span class="diagram-label">session.commit(change, context)</span>
+		<div class="flow">
+			<div class="node node--accent"><strong>1 · callback</strong><span>runs on the Session line with a <code>tx</code></span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node"><strong>2 · seal</strong><span>prepare documents; reject pending tx work</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node"><strong>3 · assemble</strong><span>one <code>StorageWrite[]</code> batch</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--violet"><strong>4 · storage.commit</strong><span>atomic; returns a <code>Seq</code></span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--accent"><strong>5 · adopt + publish</strong><span>swap prepared docs; notify listeners</span></div>
+		</div>
+		<figcaption>If the callback returns zero writes, nothing is committed and nothing is published. <code>commit()</code> resolves with the callback’s return value, not the sequence number.</figcaption>
+	</figure>
+
+	<p>Inside the callback you can create conversations and forks, append entries, create/replace tasks, admit/settle submissions, and create/change/retire documents. All of it lands together or none of it does.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">atomic-turn.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await conversation.commit(async (tx) =&gt; {
+	const todos = await tx.doc(Todos, conversation.id);
+	await tx.appendEntry(conversation.id, {
+		kind: "app.note",
+		data: { text: "user opened checkout" },
+	});
+	todos.items.push("follow up on checkout");
+	await tx.createTask(FollowUp, { delay: 60 }, {
+		ownership: { kind: "conversation" },
+	});
+}, ctx);
+// Either all three writes are visible, or none are.</code></pre>
+	</div>
+
+	<h3 id="transaction-rules">Three transaction rules to remember</h3>
+	<ol>
+		<li><strong>Reads before the first table write.</strong> A table read after the first table write throws <code>ReadAfterWrite</code>. Creation methods return the created record, so you do not need to read it back. Document access and read-your-writes remain available.</li>
+		<li><strong>Do not hold the line.</strong> An async callback holds the Session’s mutation line. Never await a model, a tool, a network call, a human, or a nested <code>commit()</code> inside it. Reads that queue on the line can deadlock the commit.</li>
+		<li><strong>Throwing rolls back.</strong> A throw from the callback or from settlement aborts every prepared change and rejects the commit. A throw from a listener does not roll back; it is reported and the remaining listeners run.</li>
+	</ol>
+
+	<h2 id="stored-vs-code">Stored vs code vs derived</h2>
+	<p>One of the most useful distinctions in the whole system:</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Category</th><th>Examples</th><th>Survives a restart?</th></tr></thead>
+			<tbody>
+				<tr><td><strong>Stored records</strong></td><td>Conversations, entries, tasks, submissions, document records and content</td><td>Yes — this is the source of truth.</td></tr>
+				<tr><td><strong>Stored names</strong></td><td>Extension names, tool names, model refs, task kind/version, <code>cwd</code></td><td>Yes. Code is re-installed by the new process; names bind to it.</td></tr>
+				<tr><td><strong>Host configuration</strong></td><td>Models, settings, environment builder, telemetry, timers, clock</td><td>No — read at each use. A new process supplies its own.</td></tr>
+				<tr><td><strong>Derived views</strong></td><td>Model context, conversation view, task graph, watches, agent events</td><td>Rebuilt from storage. Never treated as truth.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">Why names, not objects</p>
+		<p>A conversation stores “extension <code>coding</code>, tool <code>bash</code>, model <code>openai/gpt-6-sol</code>”, not a function or a class. That is why reloading an extension works and why a stored conversation can outlive a package upgrade. It is also why an uninstalled extension simply stops contributing until it is installed again.</p>
+	</div>
+
+	<h2 id="identities">IDs, sequences, and handles</h2>
+	<ul>
+		<li><strong>IDs</strong> are branded numbers from one global namespace. They increase with creation order and survive reopen. <code>mintId()</code> is async because a remote storage may allocate durably.</li>
+		<li><strong><code>Seq</code></strong> is a separate brand for commit sequence numbers: strictly increasing between commits, gaps allowed.</li>
+		<li><strong>Handles</strong> (<code>Conversation</code>, <code>Submission</code>, task IDs) hold no durable state. Compare conversations by <code>id</code>; reacquire a submission by ID after a restart.</li>
+	</ul>
+
+	<h2 id="what-next">What to hold onto</h2>
+	<p>If you remember one sentence from this chapter: <strong>code is ephemeral, names are durable, and every change goes through an atomic commit.</strong> The next chapter turns that into a running program.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">3 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. Which pair is correct?</legend>
+			<label><input type="radio" name="q1" value="a"> A Session runs tasks; a Harness only stores records.</label>
+			<label><input type="radio" name="q1" value="b"> A Session is the commit kernel; a Harness adds the scheduler, registry, models, and built-ins.</label>
+			<label><input type="radio" name="q1" value="c"> A Harness is a conversation; a Session is a submission.</label>
+			<p class="quiz-explain">The Harness wraps a Session. Without a Harness, tasks are persisted but never executed.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. What happens if a commit callback returns without writing anything?</legend>
+			<label><input type="radio" name="q2" value="a"> An empty commit marker is written.</label>
+			<label><input type="radio" name="q2" value="b"> The Session throws.</label>
+			<label><input type="radio" name="q2" value="c"> Nothing is committed and nothing is published; the callback’s return value is still returned.</label>
+			<p class="quiz-explain">Zero writes means no storage commit and no publication. This is why a read-only <code>commit(tx =&gt; tx.entry(...))</code> is a read, not a write.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. Where do extension and tool choices live?</legend>
+			<label><input type="radio" name="q3" value="a"> In <code>pi.agent</code>, stored as names and resolved against the registry at each use.</label>
+			<label><input type="radio" name="q3" value="b"> In the extension object, serialized into the transcript.</label>
+			<label><input type="radio" name="q3" value="c"> In memory only; a restart loses them.</label>
+			<p class="quiz-explain">Names are stored, code is not. That is what makes reload and restart behavior predictable.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

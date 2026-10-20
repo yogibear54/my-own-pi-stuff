@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quick Start · Pi Durable</title>
+<meta name="description" content="Install Pi Durable, open a Harness, ask your first durable question, and persist it to SQLite.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="quick-start" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 03 · Foundations</p>
+	<h1>Quick start</h1>
+	<p class="lede">One process, one storage, one conversation. In this chapter you will install the packages, open a Harness, get an answer, read the transcript, and switch from memory to SQLite so the conversation survives a restart.</p>
+	<div class="article-meta">
+		<span>⏱ 16 min read</span>
+		<span>Level: hands-on</span>
+		<span>Node ≥ 22.19</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>The three packages you actually install</li>
+			<li>How to open a Harness and ask a question</li>
+			<li>How to read the answer entry correctly</li>
+			<li>How to run without an API key using the faux provider</li>
+			<li>How to persist with SQLite and resume after a restart</li>
+		</ul>
+	</section>
+
+	<h2 id="install">Install</h2>
+	<p>Pi Durable is ESM-only and expects Node 22.19 or newer. The package root loads TypeBox because tool arguments are validated with pi-ai’s validator; if bundle size matters, prefer subpath imports where possible.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">terminal</span><span class="code-lang">bash</span></div>
+<pre><code class="language-bash">mkdir durable-hello &amp;&amp; cd durable-hello
+npm init -y
+npm pkg set type=module
+npm install @earendil-works/pi-durable @earendil-works/pi-ai @earendil-works/chord
+npm install --save-dev tsx typescript</code></pre>
+	</div>
+
+	<p>You install three packages directly:</p>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Package</th><th>Why it is there</th></tr></thead>
+			<tbody>
+				<tr><td><code>@earendil-works/pi-durable</code></td><td>The Session/Harness runtime, tasks, documents, submissions, tools.</td></tr>
+				<tr><td><code>@earendil-works/pi-ai</code></td><td>Model access, message types, providers, token usage.</td></tr>
+				<tr><td><code>@earendil-works/chord</code></td><td>Context and document state. You will use <code>BACKGROUND_CONTEXT</code> immediately.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="hello">The smallest useful app</h2>
+	<p>Create <code>hello.ts</code>. It opens a Harness over memory, creates the root conversation, submits one input, waits for the answer, and reads the assistant entry.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">hello.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import {
+	AssistantEntry,
+	createRegistry,
+	Harness,
+	MemoryStorage,
+} from "@earendil-works/pi-durable";
+
+const ctx = BACKGROUND_CONTEXT;
+const models = createModels();
+models.setProvider(openaiProvider()); // reads OPENAI_API_KEY
+
+const harness = await Harness.open(
+	new MemoryStorage(),
+	{ models, registry: createRegistry() },
+	ctx,
+);
+
+const root = await harness.root(ctx, {
+	agent: { model: { provider: "openai", modelId: "gpt-6-sol" } },
+});
+
+const submission = await root.submit(
+	{ type: "input", content: "What is the capital of France?" },
+	ctx,
+);
+const settled = await submission.wait(ctx);
+
+if (settled.status !== "done" || settled.type !== "input") {
+	throw new Error(`not answered: ${settled.status}`);
+}
+
+// generation already appended the answer; this is a read by entry id.
+const answer = await root.commit(
+	(tx) =&gt; tx.entry(AssistantEntry, settled.answer),
+	ctx,
+);
+const message = answer?.model?.[0];
+const text =
+	message?.role === "assistant"
+		? message.content.flatMap((part) =&gt; (part.type === "text" ? [part.text] : [])).join("")
+		: "";
+console.log(text);
+
+await harness.close(ctx);</code></pre>
+	</div>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">terminal</span><span class="code-lang">bash</span></div>
+<pre><code class="language-bash">export OPENAI_API_KEY="sk-..."
+npx tsx hello.ts
+# Paris.</code></pre>
+	</div>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">Model IDs move</p>
+		<p><code>gpt-6-sol</code> is the catalog identifier used throughout the Pi source and examples. Your provider account must actually have the model. If you get <code>no_model</code> or a provider 404, list the available IDs from your <code>Models</code> catalog or replace the ref with a model you know works.</p>
+	</div>
+
+	<h3 id="what-happened">What just happened</h3>
+	<ol>
+		<li><code>Harness.open()</code> opened a Session over <code>MemoryStorage</code> and reconciled any tasks. It refuses a registry that lacks the built-in tasks, which is why you use <code>createRegistry()</code>.</li>
+		<li><code>root()</code> returned the reserved root conversation, creating it on first use with the agent choices you passed.</li>
+		<li><code>submit()</code> admitted the input durably and returned a <code>Submission</code>. The built-in <code>pi.generation</code> task prepared the prompt, called the model, and appended the answer.</li>
+		<li><code>wait()</code> resolved once the input was <em>done</em>. If it had failed, it would resolve <code>unanswered</code> with a reason such as <code>model_error</code>.</li>
+		<li><code>root.commit(tx =&gt; tx.entry(AssistantEntry, settled.answer))</code> read the answer entry. No write happened, so no new commit was created. The entry was already durable.</li>
+	</ol>
+
+	<div class="callout callout--note">
+		<p class="callout-title">Why not just return the message from wait()?</p>
+		<p><code>wait()</code> returns a submission record, not a model message. Its <code>answer</code> is an <strong>entry ID</strong>. That is deliberate: the transcript is the source of truth, and the submission record stays small. Read the entry when you need the content.</p>
+	</div>
+
+	<h2 id="faux">Run it without an API key</h2>
+	<p>Every example in this tutorial can be followed with the faux provider. It returns scripted responses and is deterministic, which is ideal for tests and for learning the runtime without spending tokens.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">faux.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { createModels } from "@earendil-works/pi-ai/models";
+import {
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
+
+const faux = fauxProvider();
+const models = createModels();
+models.setProvider(faux.provider);
+
+faux.setResponses([
+	fauxAssistantMessage(
+		[fauxToolCall("bash", { command: "ls" }, { id: "call-1" })],
+		{ stopReason: "toolUse" },
+	),
+	fauxAssistantMessage("This directory holds the durable package."),
+]);
+
+const model = { provider: "faux", modelId: "faux-1" };</code></pre>
+	</div>
+
+	<p>Use <code>model</code> in <code>root(ctx, { agent: { model } })</code>. The scripted responses are consumed in order. If you need a tool, install the built-in coding tools (Chapter 9) or define your own; the faux provider only scripts the <em>model</em> side.</p>
+
+	<h2 id="transcript">Read the transcript</h2>
+	<p>Entries are returned newest-first by default. Pass an order if you want oldest-first; a cursor continues in the order it was returned with.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">transcript.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+	createRegistry,
+	Harness,
+	MemoryStorage,
+} from "@earendil-works/pi-durable";
+
+const ctx = BACKGROUND_CONTEXT;
+const models = createModels();
+// no provider needed; this script only reads
+
+const harness = await Harness.open(
+	new MemoryStorage(),
+	{ models, registry: createRegistry() },
+	ctx,
+);
+
+const root = await harness.root(ctx);
+
+const page = await root.entries({ order: "ascending" }, 20, undefined, ctx);
+for (const entry of page.items) {
+	console.log(entry.id, entry.kind, entry.data ?? "");
+}
+
+// newest-first is the default; pass `{}` (no options) to get it:
+// const newestFirst = await root.entries({}, 20, undefined, ctx);
+
+await harness.close(ctx);</code></pre>
+	</div>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">MemoryStorage is per-process</p>
+		<p><code>transcript.ts</code> opens its own <code>MemoryStorage()</code>. The entries <code>hello.ts</code> just wrote are gone &mdash; they only ever lived in that process's RAM. Running this file on its own prints nothing.</p>
+		<p>Two ways to see real output here:</p>
+		<ul>
+			<li><strong>Same process.</strong> Append the read to <code>hello.ts</code> and run it again. One script, one storage, one transcript. See <a href="#same-process">Same process</a> below.</li>
+			<li><strong>Across processes.</strong> Switch to SQLite (see <a href="#persist">Persist to SQLite</a>) so the second process can reopen the file.</li>
+		</ul>
+	</div>
+
+	<h3 id="same-process">Same process: append the read to hello.ts</h3>
+	<p>The fastest way to see a real transcript is to read it in the same process that wrote it. Add these lines to <code>hello.ts</code> just before <code>await harness.close(ctx);</code>:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">hello.ts (append)</span><span class="code-lang">ts</span></div>
+	<pre><code class="language-ts">console.log("--- transcript ---");
+const page = await root.entries({ order: "ascending" }, 20, undefined, ctx);
+for (const entry of page.items) {
+	console.log(entry.id, entry.kind, entry.data ?? "");
+}</code></pre>
+	</div>
+
+	<p>Then run <code>npx tsx hello.ts</code>. You'll see <code>Paris.</code> followed by two transcript lines &mdash; a <code>pi.user</code> entry with the question and a <code>pi.assistant</code> entry with the reply. Drop the <code>order: "ascending"</code> option to print newest-first.</p>
+
+	<p>You will typically see <code>pi.user</code>, maybe a <code>pi.system</code> baseline, and <code>pi.assistant</code>. Tool-using turns add <code>pi.tool-result</code>. A reset adds <code>pi.reset</code>; a compaction adds <code>pi.compaction</code>.</p>
+
+	<h2 id="persist">Persist to SQLite</h2>
+	<p><code>MemoryStorage</code> is for tests and demos. To survive a process exit, open a SQLite file. The adapter uses WAL mode with <code>synchronous = NORMAL</code>: commits survive a process crash; the newest commit may be lost on a power or host failure.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">persist.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+
+const storage = await openNodeSqliteStorage("./session.sqlite");
+const harness = await Harness.open(
+	storage,
+	{ models, registry: createRegistry() },
+	ctx,
+);
+
+const root = await harness.root(ctx); // the same root conversation as last time
+
+// A duplicate requestId finds the original submission instead of admitting twice.
+const again = await root.submit(
+	{ type: "input", content: "What did I just ask?", requestId: "question-2" },
+	ctx,
+);
+await again.wait(ctx);
+
+// Work a previous process left unfinished, and any due sleeps.
+harness.resume();</code></pre>
+	</div>
+
+	<div class="callout callout--danger">
+		<p class="callout-title">One process owns a storage</p>
+		<p>There is no cross-process locking. Do not point two app instances at the same SQLite file or JSONL directory. On Cloudflare, the Durable Object’s single-threaded model is the lock. On Node, run one writer process per storage (or shard by conversation into separate files/objects).</p>
+	</div>
+
+	<h2 id="storage-choice">Which storage should I use?</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Backend</th><th>Use it when</th><th>Tradeoff</th></tr></thead>
+			<tbody>
+				<tr><td><code>MemoryStorage</code></td><td>Tests, examples, ephemeral runs</td><td>Nothing survives a restart.</td></tr>
+				<tr><td>SQLite (Node)</td><td>CLI, single-node service, long-running agent</td><td>One writer process; WAL + NORMAL durability.</td></tr>
+				<tr><td>JSONL (Node)</td><td>Inspectable logs, append-only history</td><td>Keeps the whole history in memory; use SQLite for long-running agents.</td></tr>
+				<tr><td>Durable Object SQLite</td><td>Cloudflare, hibernation, per-session isolation</td><td>128 MB isolate memory; alarms and wakeups (Chapter 13).</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="layout">A sane project layout</h2>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">project tree</span><span class="code-lang">text</span></div>
+<pre><code class="language-text">durable-hello/
+├── package.json          "type": "module"
+├── tsconfig.json         module: NodeNext, target: ES2023
+├── src/
+│   ├── config.ts         models, registry, settings, env
+│   ├── extensions/       defineExtension(...) bundles
+│   ├── documents.ts      defineDoc(...) application state
+│   ├── tasks.ts          defineTask(...) business state machines
+│   ├── host.ts           Harness.open, submit, watch, close
+│   └── main.ts           HTTP/CLI entry point
+└── data/
+    └── session.sqlite</code></pre>
+	</div>
+
+	<div class="callout callout--try">
+		<p class="callout-title">Runnable examples in the package</p>
+		<p>The <code>packages/durable/test/examples</code> directory has small, runnable programs for every layer: <code>12-tasks.ts</code> for the effect sandwich, <code>13-recovery.ts</code> for a crash/reopen, <code>20-inbox.ts</code> for the queue, <code>22</code>–<code>24</code> for subagents and child tasks, and <code>26-coding-agent.ts</code> for a small coding agent. Run them from <code>packages/durable</code> with <code>node --conditions=source --experimental-strip-types test/examples/13-recovery.ts</code>.</p>
+	</div>
+
+	<h2 id="errors">First-run errors, quickly</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Symptom</th><th>Likely cause</th></tr></thead>
+			<tbody>
+				<tr><td><code>Registry lacks built-in tasks ...</code></td><td>You passed a custom object instead of <code>createRegistry()</code>, or replaced the registry incorrectly.</td></tr>
+				<tr><td><code>no_model</code></td><td>The provider/model ref does not resolve in your <code>Models</code> catalog or your account lacks access.</td></tr>
+				<tr><td>Provider 401 / 403</td><td>Missing or wrong API key. <code>openaiProvider()</code> reads <code>OPENAI_API_KEY</code>.</td></tr>
+				<tr><td><code>Cannot find module</code> or top-level await error</td><td>Missing <code>"type": "module"</code>, wrong TS module mode, or running with plain <code>node</code> instead of <code>tsx</code>.</td></tr>
+				<tr><td>Nothing survives restart</td><td>You are still on <code>MemoryStorage</code>.</td></tr>
+				<tr><td>Tools fail with an error result</td><td>No <code>env</code> was configured, so the built-in file/shell tools cannot reach a filesystem.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="next">Next: what is actually stored</h2>
+	<p>You have a working app, but you have only seen the surface. The next chapter opens the transcript: entries, active context, heads, reset, compaction, forks, atomic commits, and the watches that let a UI follow committed state.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">3 questions</span></div>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>1. What does <code>submission.wait()</code> return when the input is answered?</legend>
+			<label><input type="radio" name="q1" value="a"> The assistant’s text directly.</label>
+			<label><input type="radio" name="q1" value="b"> A new Task ID.</label>
+			<label><input type="radio" name="q1" value="c"> A settled submission record whose <code>answer</code> is an entry ID.</label>
+			<p class="quiz-explain">Read the entry by ID. The submission record is small and durable; the transcript holds the content.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>2. Why does <code>Harness.open()</code> reject a registry without the built-in tasks?</legend>
+			<label><input type="radio" name="q2" value="a"> Because the registry is stored on disk and must be complete.</label>
+			<label><input type="radio" name="q2" value="b"> Because the Harness cannot generate, run tools, or compact without them.</label>
+			<label><input type="radio" name="q2" value="c"> Because TypeScript requires all task types at compile time.</label>
+			<p class="quiz-explain">The built-ins are the actual workhorses: <code>pi.generation</code>, <code>pi.tool</code>, and <code>pi.compaction</code>.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. You opened SQLite, submitted with <code>requestId: "x"</code>, then the process died before the answer. After reopening, what should you do?</legend>
+			<label><input type="radio" name="q3" value="a"> Reopen the same storage, call <code>resume()</code>, and resubmit with the same request ID if needed.</label>
+			<label><input type="radio" name="q3" value="b"> Delete the database and start over.</label>
+			<label><input type="radio" name="q3" value="c"> Submit with a new request ID to force a new answer.</label>
+			<p class="quiz-explain">Reopening reconciles running tasks; <code>resume()</code> starts scheduling. The same request ID finds the already-admitted submission instead of duplicating it.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

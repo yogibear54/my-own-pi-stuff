@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capstone: Ship It · Pi Durable</title>
+<meta name="description" content="Build a durable operations copilot end to end with Pi Durable, then break it on purpose and watch it recover.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="capstone" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 15 · Ship it</p>
+	<h1>Capstone: a durable ops copilot</h1>
+	<p class="lede">Let us build the thing this runtime is for: an incident copilot that can inspect logs, draft a status update, page on-call exactly once, and survive the process dying between any two lines. Then we will break it on purpose.</p>
+	<div class="article-meta">
+		<span>⏱ 30 min build</span>
+		<span>Level: capstone</span>
+		<span>Full architecture</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will build</h2>
+		<ul>
+			<li>One conversation per incident, with typed state</li>
+			<li>A paging task with an idempotency key and receipt</li>
+			<li>An approval-gated tool and a guard hook</li>
+			<li>A foreground triage subagent, a background monitor, and compaction</li>
+			<li>A Node/DO host with alarms and a recovery runbook</li>
+		</ul>
+	</section>
+
+	<h2 id="product">The product</h2>
+	<p><strong>Ops Copilot</strong> is a chat surface for an on-call engineer. Each incident gets its own conversation. The copilot can:</p>
+	<ul>
+		<li>search logs and read runbooks through tools;</li>
+		<li>delegate log triage to a cheaper subagent;</li>
+		<li>draft a status update for the incident channel;</li>
+		<li>page the on-call engineer — but only after an explicit approval is committed;</li>
+		<li>keep a background monitor that checks a metric every few minutes and reports back;</li>
+		<li>survive a process restart, a DO eviction, a duplicate webhook, and a crash between paging and recording the receipt.</li>
+	</ul>
+
+	<figure class="diagram">
+		<span class="diagram-label">Architecture</span>
+		<div class="flow">
+			<div class="flow-col">
+				<div class="node node--accent"><strong>Incident conversation</strong><span>one per incident</span></div>
+				<div class="node"><strong>IncidentDoc</strong><span>severity, status, approval, notes</span></div>
+				<div class="node"><strong>pi.agent</strong><span>model, tools, instructions</span></div>
+			</div>
+			<div class="flow-arrow">→</div>
+			<div class="flow-col">
+				<div class="node node--violet"><strong>pi.generation</strong><span>the copilot’s run</span></div>
+				<div class="node"><strong>search_logs / read_runbook</strong><span>read-only tools</span></div>
+				<div class="node"><strong>page_on_call</strong><span>approval-gated tool</span></div>
+				<div class="node"><strong>triage subagent</strong><span>owned conversation</span></div>
+			</div>
+			<div class="flow-arrow">→</div>
+			<div class="flow-col">
+				<div class="node node--amber"><strong>app.page-on-call</strong><span>task with key + receipt</span></div>
+				<div class="node node--dashed"><strong>app.monitor</strong><span>background sleep/report</span></div>
+				<div class="node"><strong>pager</strong><span>deduplicates on key</span></div>
+			</div>
+		</div>
+		<figcaption>The conversation is the UI and audit surface. Documents hold current state. Tasks hold side effects and long waits. The pager is the only external effect that must be exactly-once.</figcaption>
+	</figure>
+
+	<h2 id="invariants">Write the invariants first</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Invariant</th><th>Mechanism</th></tr></thead>
+			<tbody>
+				<tr><td>One conversation per incident</td><td>Create it with an incident ID; use the provider session UUID for cache affinity.</td></tr>
+				<tr><td>No page without approval</td><td>Approval is committed to <code>IncidentDoc</code>; a <code>beforeTool</code> hook blocks otherwise.</td></tr>
+				<tr><td>No duplicate page</td><td><code>app.page-on-call</code> stores <code>page:&lt;incidentId&gt;</code> before calling the pager; the pager deduplicates.</td></tr>
+				<tr><td>Every page has a receipt</td><td>The task is terminal only after the pager returns a receipt; the receipt is in the outcome.</td></tr>
+				<tr><td>Restart-safe</td><td>SQLite/DO storage; <code>resume()</code>; stable request IDs; replay-safe tools.</td></tr>
+				<tr><td>Bounded context</td><td>Compaction with per-model thresholds; summaries are durable entries.</td></tr>
+				<tr><td>Operator visibility</td><td><code>taskGraph()</code>, <code>inspect()</code>, <code>onReport</code>, telemetry, usage.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="step1">Step 1: the incident document</h2>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">incident.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { defineDoc } from "@earendil-works/pi-durable";
+
+type Severity = "sev1" | "sev2" | "sev3";
+type Incident = {
+	id: string;
+	title: string;
+	severity: Severity;
+	status: "open" | "mitigated" | "closed";
+	pageApprovedBy?: string;
+	pageApprovedAt?: number;
+	notes: string[];
+};
+
+export const IncidentDoc = defineDoc&lt;Incident&gt;({
+	kind: "app.incident",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",       // a branch starts with no incident state
+	initial: () =&gt; ({
+		id: "",
+		title: "",
+		severity: "sev2",
+		status: "open",
+		notes: [],
+	}),
+	checkpointWhen: () =&gt; false,
+});</code></pre>
+	</div>
+
+	<p>Create the conversation and seed the document in the same commit:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">create-incident.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const conversation = await harness.createConversation(
+	{
+		ownership: { kind: "ownerless" },
+		agent: {
+			model: { provider: "openai", modelId: "gpt-6-sol" },
+			instructions: "You are an incident copilot. Be concise and evidence-driven.",
+		},
+		init: async (tx, id) =&gt; {
+			const incident = await tx.doc(IncidentDoc, id);
+			incident.id = "INC-4821";
+			incident.title = "Checkout latency spike";
+			incident.severity = "sev1";
+		},
+	},
+	ctx,
+);</code></pre>
+	</div>
+
+	<h2 id="step2">Step 2: the paging task</h2>
+	<p>The task owns the effect and the receipt. The key is derived from the incident, stored before the call, and reused on every attempt.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">page-task.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { defineTask } from "@earendil-works/pi-durable";
+
+type PageInput = { incidentId: string; message: string };
+type PageState =
+	| { phase: "prepare" }
+	| { phase: "send"; key: string };
+type PageResult = { receipt: string };
+
+export const PageOnCall = defineTask&lt;PageInput, PageState, PageResult&gt;({
+	name: "app.page-on-call",
+	version: 1,
+	initial: () =&gt; ({ phase: "prepare" }),
+	phases: {
+		prepare: async (task, runtime, ctx) =&gt; {
+			await runtime.commit(
+				() =&gt; ({
+					status: "running",
+					checkpoint: {
+						phase: "send",
+						key: `page:${task.input.incidentId}`,
+					},
+				}),
+				ctx,
+			);
+		},
+
+		send: async (task, runtime, ctx) =&gt; {
+			const { key } = task.state.checkpoint;
+			// The pager deduplicates on key. A rerun returns the same receipt.
+			const receipt = await pager.page(key, task.input.message);
+			await runtime.commit(
+				() =&gt; ({
+					status: "terminal",
+					outcome: { status: "completed", result: { receipt } },
+				}),
+				ctx,
+			);
+		},
+	},
+
+	abort: async (_task, runtime, ctx) =&gt; {
+		await runtime.commit(
+			() =&gt; ({ status: "terminal", outcome: { status: "aborted" } }),
+			ctx,
+		);
+	},
+});</code></pre>
+	</div>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">The pager must deduplicate</p>
+		<p><code>pager.page(key, message)</code> is a stand-in. In production, pass the key as the provider’s idempotency key, or look up the page by key before sending. If the provider cannot deduplicate, query it after a restart before retrying.</p>
+	</div>
+
+	<h2 id="step3">Step 3: the approval-gated tool</h2>
+	<p>The tool asks for the current incident state, refuses without approval, creates the task as a child of the call, and waits for the receipt. It is <code>replay: "safe"</code> because the pager key makes the effect idempotent; the child task itself may be duplicated on a rerun, but the page will not be.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">page-tool.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { Type } from "@earendil-works/pi-ai";
+import { defineTool } from "@earendil-works/pi-durable";
+
+export const pageOnCallTool = defineTool({
+	name: "page_on_call",
+	description: "Page the on-call engineer for this incident. Requires explicit approval.",
+	parameters: Type.Object({
+		incidentId: Type.String(),
+		message: Type.String(),
+	}),
+	structuredOutputSchema: Type.Object({
+		receipt: Type.String(),
+		taskId: Type.Number(),
+	}),
+	replay: "safe",
+	execute: async (args, api, ctx) =&gt; {
+		const incident = await api.snapshot(IncidentDoc, api.conversationId, ctx);
+		if (incident?.pageApprovedBy === undefined) {
+			throw new Error("No approval on file. Ask the operator to approve paging first.");
+		}
+
+		const taskId = await api.createTask(
+			PageOnCall,
+			{ incidentId: args.incidentId, message: args.message },
+			{ ownership: { kind: "task", taskId: api.taskId } },
+			ctx,
+		);
+
+		const settled = await api.waitForTask(taskId, ctx);
+		if (settled.state.outcome.status !== "completed") {
+			throw new Error(`paging ${settled.state.outcome.status}`);
+		}
+
+		const { receipt } = settled.state.outcome.result;
+		return {
+			output: [{ type: "text", text: `Paged on-call. Receipt: ${receipt}` }],
+			structuredOutput: { receipt, taskId },
+		};
+	},
+});</code></pre>
+	</div>
+
+	<p>The guard hook is the second line of defense. It runs before the tool’s intent is committed, so a missing approval blocks the call without creating a task:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">guard.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">export const IncidentGuard = defineExtension({
+	name: "incident-guard",
+	hooks: [
+		hook(ToolTask, {
+			beforeTool: async (call, api, ctx) =&gt; {
+				if (call.name !== "page_on_call") return;
+				const incident = await api.snapshot(IncidentDoc, api.conversationId, ctx);
+				if (incident?.pageApprovedBy === undefined) {
+					return { block: "Paging requires a committed approval." };
+				}
+			},
+		}),
+	],
+});</code></pre>
+	</div>
+
+	<p>Approval is just a commit. It can come from a UI button, a CLI command, or another tool — as long as it is durable before the page tool runs:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">approve.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await conversation.commit(async (tx) =&gt; {
+	const incident = await tx.doc(IncidentDoc, conversation.id);
+	incident.pageApprovedBy = "ann@example.com";
+	incident.pageApprovedAt = Date.now();
+	incident.notes.push("Approved paging on-call.");
+}, ctx);</code></pre>
+	</div>
+
+	<h2 id="step4">Step 4: tools, sections, and a subagent</h2>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">extension.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { Type } from "@earendil-works/pi-ai";
+import {
+	defineExtension,
+	defineTool,
+	section,
+} from "@earendil-works/pi-durable";
+
+const searchLogs = defineTool({
+	name: "search_logs",
+	description: "Search the incident's logs for a query and time range.",
+	parameters: Type.Object({
+		query: Type.String(),
+		from: Type.String(),
+		to: Type.String(),
+	}),
+	execute: async (args, api) =&gt; {
+		const hits = await logs.search(args.query, args.from, args.to);
+		return {
+			output: [{ type: "text", text: hits.map((hit) =&gt; hit.line).join("\n") }],
+			details: { count: hits.length },
+		};
+	},
+});
+
+const readRunbook = defineTool({
+	name: "read_runbook",
+	description: "Read the runbook for a service.",
+	parameters: Type.Object({ service: Type.String() }),
+	execute: async (args, api) =&gt; {
+		const text = await runbooks.read(args.service);
+		return { output: [{ type: "text", text }] };
+	},
+});
+
+export const IncidentCopilot = defineExtension({
+	name: "incident-copilot",
+	tools: [searchLogs, readRunbook, pageOnCallTool],
+	sections: [
+		section("role", () =&gt; "You are an incident copilot. Cite evidence, not vibes.", { tag: false }),
+		section("policy", () =&gt; [
+			"Never page without a committed approval.",
+			"Prefer read-only tools until the operator asks for an action.",
+			"Put the incident ID in every status update.",
+		].join("\n")),
+	],
+});</code></pre>
+	</div>
+
+	<p>A triage subagent keeps the main conversation clean. Use the replay-safe foreground pattern from Chapter 12:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">triage.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { configure } from "@earendil-works/pi-durable";
+
+const triage = defineTool({
+	name: "triage_logs",
+	description: "Delegate a bounded log investigation to a cheaper model.",
+	parameters: Type.Object({ question: Type.String() }),
+	replay: "safe",
+	execute: async (args, api, ctx) =&gt; {
+		const child = await api.commit(async (tx) =&gt; {
+			const existing = (
+				await tx.scanConversations({ ownerTaskId: api.taskId }, 1)
+			).items[0];
+			if (existing) return existing.id;
+
+			const created = await tx.createConversation({
+				ownership: { kind: "task", taskId: api.taskId },
+			});
+			await configure(tx, created.id, {
+				model: cheapModel,
+				extensions: { remove: [IncidentCopilot] },
+				tools: [searchLogs, readRunbook],
+			});
+			return created.id;
+		}, ctx);
+
+		await api.details({ conversationId: child }, ctx);
+		const request = {
+			type: "input",
+			content: args.question,
+			requestId: `triage:${api.taskId}`,
+		} as const;
+
+		const handle = await api.conversation(child, ctx);
+		const settled = await (await handle!.submit(request, ctx)).wait(ctx);
+		return { output: [{ type: "text", text: settled.status }] };
+	},
+});</code></pre>
+	</div>
+
+	<h2 id="step5">Step 5: background monitor</h2>
+	<p>The monitor is a task that sleeps, checks a metric, and posts a note back to the incident conversation. It is owned by a background anchor, so the operator’s Esc does not kill it.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">monitor.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import type { ConversationId } from "@earendil-works/pi-durable";
+
+type MonitorState =
+	| { phase: "wait"; checks: number }
+	| { phase: "check"; checks: number };
+
+const Monitor = defineTask&lt;{ conversationId: ConversationId }, MonitorState, null&gt;({
+	name: "app.incident-monitor",
+	version: 1,
+	initial: () =&gt; ({ phase: "wait", checks: 0 }),
+	phases: {
+		wait: (task, runtime, ctx) =&gt;
+			runtime.sleepUntil(runtime.now() + 5 * 60_000, {
+				phase: "check",
+				checks: task.state.checkpoint.checks,
+			}, ctx),
+
+		check: async (task, runtime, ctx) =&gt; {
+			const value = await metrics.p95("checkout");
+			if (value &lt; 250) {
+				await runtime.commit(() =&gt; ({
+					status: "terminal",
+					outcome: { status: "completed", result: null },
+				}), ctx);
+				return;
+			}
+
+			// A note is a display-only entry; it does not start a model run.
+			await runtime.commit(async (tx) =&gt; {
+				await tx.appendEntry(task.input.conversationId, {
+					kind: "app.monitor-note",
+					data: { value, at: runtime.now() },
+				});
+				return {
+					status: "sleeping",
+					until: runtime.now() + 5 * 60_000,
+					checkpoint: { phase: "check", checks: task.state.checkpoint.checks + 1 },
+				};
+			}, ctx);
+		},
+	},
+
+	abort: async (_task, runtime, ctx) =&gt; {
+		await runtime.commit(
+			() =&gt; ({ status: "terminal", outcome: { status: "aborted" } }),
+			ctx,
+		);
+	},
+});</code></pre>
+	</div>
+
+	<p>Create it as a conversation-owned background task, or under a background anchor:</p>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">start-monitor.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await conversation.commit(
+	(tx) =&gt; tx.createTask(
+		Monitor,
+		{ conversationId: conversation.id },
+		{ ownership: { kind: "conversation" }, background: true },
+	),
+	ctx,
+);</code></pre>
+	</div>
+
+	<p>A background task does not keep the conversation busy. Its sleep is durable; with <code>onWake</code>, the host alarm wakes it. Stop it with <code>abortTask(id)</code> or <code>conversation.abort(ctx, { background: true })</code>.</p>
+
+	<h2 id="step6">Step 6: host wiring</h2>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">host.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+
+const ctx = BACKGROUND_CONTEXT;
+const models = createModels();
+models.setProvider(openaiProvider());
+
+const registry = createRegistry();
+registry.install(IncidentCopilot);
+registry.install(IncidentGuard);
+// registry.install(createCodemodeExtension(...)) if you want code mode
+
+const storage = await openNodeSqliteStorage("./data/ops.sqlite");
+const harness = await Harness.open(storage, {
+	models,
+	registry,
+	env: ({ cwd }) =&gt; new NodeExecutionEnv({ cwd: cwd ?? process.cwd() }),
+	onReport: (error, info) =&gt; {
+		// Route task_parked, session_failed, task_faulted to your alerting.
+		console.error(info.type, error);
+	},
+	settings: {
+		compaction: {
+			reserveTokens: 16_384,
+			keepRecentTokens: 20_000,
+			backgroundTokens: 32_768,
+			modelOverrides: {
+				"local/small-32k": {
+					reserveTokens: 4_096,
+					keepRecentTokens: 8_000,
+					backgroundTokens: 4_096,
+				},
+			},
+		},
+	},
+}, ctx);
+
+harness.resume();</code></pre>
+	</div>
+
+	<p>On Cloudflare, replace the storage with <code>openDurableObjectSqliteStorage(state.storage)</code> and wire <code>onWake</code>/<code>alarm()</code> as in Chapter 13. The same tasks, documents, and tools run unchanged.</p>
+
+	<h2 id="drills">Failure drills</h2>
+	<p>Run these against the capstone. Each one should have a known, observable outcome.</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Drill</th><th>How</th><th>Expected</th></tr></thead>
+			<tbody>
+				<tr><td>Crash before the page</td><td>Kill after approval, before <code>pager.page</code>.</td><td>Task reruns from <code>prepare</code>/<code>send</code>; one page.</td></tr>
+				<tr><td>Crash after the page</td><td>Kill after <code>pager.page</code> returns, before the terminal commit.</td><td>Rerun with the same key; pager returns the original receipt; one page.</td></tr>
+				<tr><td>Duplicate webhook</td><td>Deliver the same incident creation twice with the same <code>requestId</code>.</td><td>One submission; no second run.</td></tr>
+				<tr><td>Approval race</td><td>Call <code>page_on_call</code> before the approval commit.</td><td>Hook blocks; no page; model can ask for approval.</td></tr>
+				<tr><td>DO eviction during monitor sleep</td><td>Evict, advance the clock, fire the alarm.</td><td>Monitor resumes once at its checkpoint; no duplicate check.</td></tr>
+				<tr><td>Poison task</td><td>Make <code>pager.page</code> throw deterministically.</td><td>After <code>restartLimit</code>, task parked; surfaced in <code>inspect()</code>; <code>retryTask()</code> after the fix.</td></tr>
+				<tr><td>Long incident</td><td>Keep chatting past the background threshold.</td><td>Background compaction; summary entry; older context out of the prompt, still stored.</td></tr>
+				<tr><td>Storage failure</td><td>Make a storage method throw.</td><td><code>SessionFailed</code>, Harness closes, <code>onReport</code> <code>session_failed</code>; reopen and reuse request IDs.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="exercises">Exercises</h2>
+	<div class="card-grid two">
+		<article class="card">
+			<span class="card-kicker">01</span>
+			<h3>Time-travel the incident</h3>
+			<p>Change <code>IncidentDoc</code> to <code>history: "rewindable"</code> and <code>fork: "asOf"</code>. Add a “what did the operator know at this entry?” panel using <code>snapshotAsOf()</code>.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">02</span>
+			<h3>Background status reporter</h3>
+			<p>Add a reporter task that waits for the monitor’s terminal receipt and posts a follow-up input to the incident conversation. Use a stable request ID so a restart does not double-post.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">03</span>
+			<h3>Per-tenant sandbox</h3>
+			<p>Add a <code>SandboxDoc</code> and make <code>env</code> read it. Give each tenant a directory/container. Test that a fork with <code>fork: "initial"</code> gets no sandbox until assigned.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">04</span>
+			<h3>Code-mode triage</h3>
+			<p>Install <code>createCodemodeExtension()</code> with the log tools callable by scripts but not offered to the model. Have the model write one script that searches three patterns and returns a table.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">05</span>
+			<h3>Telemetry dashboard</h3>
+			<p>Wire <code>DURABLE_TELEMETRY_SCHEMA</code> to your adapter. Chart phase duration, active tasks, and reports by type. Keep content out of attributes.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">06</span>
+			<h3>Deploy to a Durable Object</h3>
+			<p>Port the host to a DO with the fallback alarm, <code>onWake</code>, heartbeat, and <code>alarm()</code> re-arm. Run the eviction test before you trust it.</p>
+		</article>
+	</div>
+
+	<h2 id="done">You are done when…</h2>
+	<ul>
+		<li>You can explain why the paging key is stored before the call.</li>
+		<li>You can find a parked task and decide whether to retry it.</li>
+		<li>You can point to the document that gates the dangerous tool.</li>
+		<li>You can restart the process mid-page and show one page, one receipt.</li>
+		<li>You can explain what compaction changed and what it left in storage.</li>
+	</ul>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">The real lesson</p>
+		<p>Pi Durable does not remove failure. It moves failure to a place you can see: a checkpoint, a report, a blocked task, a receipt. The design work is deciding what is an entry, what is a document, what is a task, and which effects need a key. That is the job.</p>
+	</div>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Final check</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>1. Where does the paging idempotency key come from?</legend>
+			<label><input type="radio" name="q1" value="a"> A random UUID generated inside <code>pager.page()</code>.</label>
+			<label><input type="radio" name="q1" value="b"> The page receipt, after the call.</label>
+			<label><input type="radio" name="q1" value="c"> A stable value derived from the incident, stored in the checkpoint before the call.</label>
+			<p class="quiz-explain">The key must exist before the effect and be stable across reruns. The pager deduplicates on it.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>2. Why is the page tool both guarded by a hook and checked inside <code>execute()</code>?</legend>
+			<label><input type="radio" name="q2" value="a"> Hooks are not reliable.</label>
+			<label><input type="radio" name="q2" value="b"> The hook blocks early without creating a task; the in-tool check protects against other callers and races.</label>
+			<label><input type="radio" name="q2" value="c"> The tool cannot read documents.</label>
+			<p class="quiz-explain">Defense in depth: the hook is a fast, visible guard; the tool’s own read is the last check before the effect.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. The monitor sleeps five minutes between checks. What holds the invocation during the sleep?</legend>
+			<label><input type="radio" name="q3" value="a"> Nothing. The task stores the deadline and holds no invocation.</label>
+			<label><input type="radio" name="q3" value="b"> A <code>setTimeout</code> in the Harness.</label>
+			<label><input type="radio" name="q3" value="c"> A blocked worker thread.</label>
+			<p class="quiz-explain">This is the point of durable sleeps. The host may hibernate; the alarm or clock resumes the task at its checkpoint.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>4. After a crash, which of these is <em>not</em> a valid recovery action?</legend>
+			<label><input type="radio" name="q4" value="a"> Reopen the same storage and call <code>resume()</code>.</label>
+			<label><input type="radio" name="q4" value="b"> Reuse the same <code>requestId</code> for a resubmission.</label>
+			<label><input type="radio" name="q4" value="c"> Replay every in-flight external effect unconditionally.</label>
+			<p class="quiz-explain">Only replay-safe work may rerun, and even then the effect must be idempotent or reconcilable. Blindly replaying effects is how you double-charge.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

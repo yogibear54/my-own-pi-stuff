@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Durable Tasks · Pi Durable</title>
+<meta name="description" content="Define durable tasks, commit checkpoints, use the effect sandwich, memos, replay policy, and durable sleeps in Pi Durable.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="tasks" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 06 · Core runtime</p>
+	<h1>Durable tasks</h1>
+	<p class="lede">A task is a small state machine that saves its checkpoint after every step. The rest of the chapter is one idea repeated: save the intent before the effect, save the receipt after it, and make the rerun safe.</p>
+	<div class="article-meta">
+		<span>⏱ 22 min read</span>
+		<span>Level: core</span>
+		<span>Interactive crash lab</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>How to define a task and its phases</li>
+			<li>Why a phase reruns from the top and what that implies</li>
+			<li>The effect sandwich and how to choose an idempotency key</li>
+			<li>How memos deduplicate small effects</li>
+			<li>How to sleep without holding an invocation</li>
+		</ul>
+	</section>
+
+	<h2 id="anatomoy">Anatomy of a task</h2>
+	<p>A task definition has a registered name, a version, an initial checkpoint, a phase map, and an abort handler. The state type must be a discriminated union with a <code>phase</code> field; each handler is narrowed to its phase.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">task.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { defineTask } from "@earendil-works/pi-durable";
+
+type Input = { amount: number };
+type State =
+	| { phase: "prepare" }
+	| { phase: "charge"; key: string }
+	| { phase: "confirm"; receipt: string };
+type Result = { receipt: string };
+
+const Payment = defineTask&lt;Input, State, Result&gt;({
+	name: "app.payment",
+	version: 1,
+	initial: () =&gt; ({ phase: "prepare" }),
+	phases: {
+		prepare: async (task, runtime, ctx) =&gt; { /* ... */ },
+		charge: async (task, runtime, ctx) =&gt; { /* ... */ },
+		confirm: async (task, runtime, ctx) =&gt; { /* ... */ },
+	},
+	abort: async (_task, runtime, ctx) =&gt; {
+		await runtime.commit(
+			() =&gt; ({ status: "terminal", outcome: { status: "aborted" } }),
+			ctx,
+		);
+	},
+});</code></pre>
+	</div>
+
+	<p>A task record also has an immutable <strong>owner</strong> (its conversation or another task), an immutable <strong>input</strong>, a live <strong>checkpoint</strong>, optional <strong>memos</strong>, and a terminal <strong>outcome</strong>. The six statuses are:</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Status</th><th>Meaning</th><th>Holds an invocation?</th></tr></thead>
+			<tbody>
+				<tr><td><code>pending</code></td><td>Eligible for scheduling; may be blocked by a missing definition.</td><td>No</td></tr>
+				<tr><td><code>running</code></td><td>Reserved by one in-memory invocation.</td><td>Yes</td></tr>
+				<tr><td><code>waiting</code></td><td>Parked until every task in <code>on</code> is terminal.</td><td>No</td></tr>
+				<tr><td><code>sleeping</code></td><td>Parked until the Harness clock reaches <code>until</code>.</td><td>No</td></tr>
+				<tr><td><code>completing</code></td><td>Outcome decided, but ordinary owned work is still live.</td><td>No</td></tr>
+				<tr><td><code>terminal</code></td><td>Durable receipt. No more code runs.</td><td>No</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>Handlers may commit only <code>running</code>, <code>waiting</code>, <code>sleeping</code>, or <code>terminal</code>. <code>pending</code> is written by reconciliation and definition handover; <code>completing</code> is derived by the scheduler when a terminal state arrives while owned work is still live.</p>
+
+	<h2 id="commit">The only way to make progress</h2>
+	<p>A phase handler changes the task only through <code>runtime.commit()</code>. The callback returns the next state, or <code>undefined</code> to leave the state unchanged. Returning without durable progress faults the task.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">progress.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await runtime.commit((tx, current) =&gt; {
+	// Read only through tx inside the callback.
+	return {
+		status: "running",
+		checkpoint: { phase: "charge", key: `payment-${current.id}` },
+	};
+}, ctx);</code></pre>
+	</div>
+
+	<p><code>runtime.commit()</code> re-reads the task on the Session line. It rejects if the task is terminal, the invocation has ended, the Harness is closing, or an abort mark arrived. The returned state replaces the checkpoint in the same commit as any entries or documents the callback writes.</p>
+
+	<div class="callout callout--danger">
+		<p class="callout-title">The callback is a commit, not a transaction you can await</p>
+		<p>Inside <code>runtime.commit()</code>, read through <code>tx</code> only. Do not call <code>snapshot()</code>, <code>documentState()</code>, <code>watchDoc()</code>, <code>getTask()</code>, or another Session read: those can queue behind the commit you are holding and never resolve.</p>
+	</div>
+
+	<h2 id="sandwich">The effect sandwich</h2>
+	<p>This is the pattern to internalize. The exact same handler may run twice; the checkpoint decides what is safe.</p>
+
+	<figure class="diagram">
+		<span class="diagram-label">One phase, one retry unit</span>
+		<div class="flow">
+			<div class="node node--accent"><strong>1 · save intent</strong><span>“I am about to charge key K”</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--amber"><strong>2 · do the effect</strong><span>bank.charge(K, amount)</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--violet"><strong>3 · save receipt</strong><span>terminal or next phase</span></div>
+		</div>
+		<figcaption>A crash between 1 and 2 is safe: the effect never happened. A crash between 2 and 3 is the dangerous window: the effect may have happened, so the rerun must be safe.</figcaption>
+	</figure>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">payment.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const payments = new Map&lt;string, number&gt;(); // stand-in for the bank
+
+phases: {
+	prepare: async (task, runtime, ctx) =&gt; {
+		await runtime.commit(
+			() =&gt; ({
+				status: "running",
+				checkpoint: { phase: "charge", key: `payment-${task.id}` },
+			}),
+			ctx,
+		);
+	},
+
+	charge: async (task, runtime, ctx) =&gt; {
+		const key = task.state.checkpoint.key;
+
+		// The bank deduplicates on the key. A retry returns the same receipt.
+		if (!payments.has(key)) payments.set(key, task.input.amount * 100);
+		const receipt = payments.get(key)!;
+
+		await runtime.commit(
+			() =&gt; ({
+				status: "terminal",
+				outcome: { status: "completed", result: { receipt } },
+			}),
+			ctx,
+		);
+	},
+},</code></pre>
+	</div>
+
+	<h3 id="key">Choosing the key</h3>
+	<p>The key must be <strong>generated before the effect</strong> and <strong>stored in the checkpoint</strong>. Do not regenerate it on replay, and do not derive it from anything that can change between attempts. Common choices:</p>
+	<ul>
+		<li>an application order ID or idempotency key from the request;</li>
+		<li>the task ID plus the effect name, as above;</li>
+		<li>a provider idempotency key stored in the task input.</li>
+	</ul>
+	<p>The receiver must actually deduplicate. If it does not, the second call may charge twice; the key only helps when the other side honors it. If you cannot make the effect idempotent, reconcile by querying the receiver after a restart before deciding to retry.</p>
+
+	<h2 id="lab">Lab: crash the payment</h2>
+	<p>Change the crash point and step through the task. The left pane is durable state; the right is the external world. Watch what a restart replays and what the bank sees.</p>
+
+	<div data-demo="crash-lab"></div>
+
+	<h2 id="rerun">What reruns, and from where</h2>
+	<p>A phase reruns <strong>from its top</strong> after a crash or a close. Everything before the last committed checkpoint is not replayed by the runtime; everything after it may run again. Consequences:</p>
+	<ul>
+		<li>Compute deterministic values before the effect, or store them in the checkpoint.</li>
+		<li>Do not generate a new key after the effect.</li>
+		<li>Do not assume a phase runs only once.</li>
+		<li>Do not sleep in the middle of a phase; end the phase asleep and continue in the next phase.</li>
+	</ul>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">Phase handlers are not transactions</p>
+		<p>The checkpoint is atomic, but the external effect is not part of it. A phase can have committed nothing and still have sent an email. That is why the intent must be saved before the effect and the effect must be idempotent or reconcilable.</p>
+	</div>
+
+	<h2 id="memos">Memos: small first-writer-wins facts</h2>
+	<p>A memo is a tiny durable value attached to a live task. It survives checkpoints and reruns, and it is dropped when the task becomes terminal. <code>memo(name, candidate)</code> stores the candidate only if no value exists and returns the durable winner.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">memo.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">tick: async (task, runtime, ctx) =&gt; {
+	const n = task.state.checkpoint.n;
+
+	// Print at most once per tick, even if the phase reruns.
+	if ((await runtime.memo(`printed-${n}`, ctx)) === undefined) {
+		await runtime.memo(`printed-${n}`, true, ctx);
+		console.log(`tick ${n}`);
+	}
+
+	if (n === task.input.to) {
+		await runtime.commit(
+			() =&gt; ({ status: "terminal", outcome: { status: "completed", result: `counted to ${n}` } }),
+			ctx,
+		);
+		return;
+	}
+
+	await runtime.sleepUntil(runtime.now() + 50, { phase: "tick", n: n + 1 }, ctx);
+},</code></pre>
+	</div>
+
+	<p>Memos are for small values: a flag, a receipt ID, a cursor. Use a document for bulk progress. Hooks share the task’s memo namespace, so prefix names to avoid collisions. Memo names are own-property only; inherited keys cannot resolve.</p>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">Version check</p>
+		<p>Durable sleeps — the <code>sleeping</code> status, <code>sleepUntil()</code>, <code>setTimer()</code>, and <code>Harness.wake()</code> — are in the source tree at this guide’s commit but are <strong>not in the published 1.3.0 package</strong>. If you are pinned to 1.3.0, upgrade to a build that includes them, or model the wait with a host timer and a task that rechecks. The rest of the effect-sandwich guidance is unchanged.</p>
+	</div>
+
+	<h2 id="sleep">Sleeping without holding an invocation</h2>
+	<p>A durable sleep ends the phase. The task stores <code>{ status: "sleeping", until, checkpoint }</code>, holds no invocation, and survives a restart. The next phase runs when the Harness clock reaches <code>until</code>.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">sleep.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">wait: (task, runtime, ctx) =&gt;
+	runtime.sleepUntil(task.input.at, { phase: "deliver" }, ctx),
+
+deliver: async (task, runtime, ctx) =&gt; {
+	await notify(task.input.text);
+	await runtime.commit(
+		() =&gt; ({ status: "terminal", outcome: { status: "completed", result: null } }),
+		ctx,
+	);
+},</code></pre>
+	</div>
+
+	<p>There is no sleep in the middle of a phase. A phase reruns from the top after a restart, so an in-memory wait would restart every time. Put the work after the wait in the <strong>next phase</strong> and carry what it needs in the checkpoint.</p>
+
+	<h3 id="timers">Sleep vs setTimer</h3>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th></th><th><code>sleepUntil()</code></th><th><code>setTimer()</code></th></tr></thead>
+			<tbody>
+				<tr><td>Durable?</td><td>Yes, stored in the task record</td><td>No, disarmed when the invocation ends</td></tr>
+				<tr><td>Holds an invocation?</td><td>No</td><td>Yes</td></tr>
+				<tr><td>Survives restart?</td><td>Yes, resumes when due</td><td>No</td></tr>
+				<tr><td>Use for</td><td>Waiting between phases, retries, reminders</td><td>Pacing work inside a phase, throttled progress</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>Generation retry backoffs, deferred-response polls, and compaction retry backoffs sleep the same way, so a host can stop or hibernate during a backoff. A record stored mid-backoff by an older version sleeps again when it resumes before its time.</p>
+
+	<h2 id="replay">Replay policy is for tools, not tasks</h2>
+	<p>Task phases always rerun from the checkpoint after a crash. Tools have an extra policy because a tool call is a durable <code>pi.tool</code> task whose <code>execute()</code> may have external effects:</p>
+	<ul>
+		<li><code>replay: "safe"</code>: after a crash during <code>execute()</code>, rerun with the stored arguments. The tool must be idempotent.</li>
+		<li><code>replay: "unsafe"</code> (default): after a crash, the model gets an <code>interrupted</code> error result with the output committed so far. The call is not rerun.</li>
+	</ul>
+	<p>The check requires both the stored and the current policy to be safe. Nested calls of a non-replay-safe tool are abandoned after a restart, as are child tasks that tool created with <code>api.createTask()</code>.</p>
+
+	<h2 id="versioning">Versions, migration, and handover</h2>
+	<p>A task definition is stored by name and version. When the registry resolves a different definition object, the scheduler can hand the task over:</p>
+	<ul>
+		<li>same version, or a newer version with <code>migrate</code> → commit back to <code>pending</code>, end the invocation, and reserve again under the new definition;</li>
+		<li>missing or incompatible definition → keep running under the old definition and report <code>task_outdated</code> once;</li>
+		<li>migration throws → block the task with <code>migration_failed</code> and retry only after a different definition object resolves.</li>
+	</ul>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">migrate.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">migrate: (input, checkpoint, fromVersion) =&gt; {
+	if (fromVersion &lt; 2) {
+		const old = checkpoint as { phase: "charge"; key: string };
+		return { input, checkpoint: { phase: "charge", key: old.key, attempt: 0 } };
+	}
+	return { input, checkpoint };
+},</code></pre>
+	</div>
+
+	<h2 id="receipts">Keep receipts small</h2>
+	<p>The terminal outcome is a durable receipt. Store IDs, not payloads. A large result belongs in an entry or a document; the receipt points at it. This keeps task records cheap to scan and keeps the result typed and queryable where it belongs.</p>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">The three questions</p>
+		<p>Before writing a task, answer: (1) What is the checkpoint after each phase? (2) If this phase reruns, what external effect might happen twice? (3) What durable fact proves the effect already happened? If you cannot answer all three, split the phase.</p>
+	</div>
+
+	<h2 id="next">Next: who runs it</h2>
+	<p>You can define a task, but someone has to reserve it, wait for its children, mark aborts, and reconcile after a crash. Chapter 7 opens the scheduler and the ownership tree.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>1. Where must an idempotency key be created?</legend>
+			<label><input type="radio" name="q1" value="a"> After the external effect, from the receipt.</label>
+			<label><input type="radio" name="q1" value="b"> In memory, on every attempt.</label>
+			<label><input type="radio" name="q1" value="c"> Before the effect, stored in the checkpoint or input.</label>
+			<p class="quiz-explain">A key generated after the effect is not available to the first attempt; one generated per attempt differs on replay.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>2. A crash happens after the effect but before the next checkpoint. What does the task do on reopen?</legend>
+			<label><input type="radio" name="q2" value="a"> It resumes at the line after the effect.</label>
+			<label><input type="radio" name="q2" value="b"> It reruns the phase from its top, using the last committed checkpoint.</label>
+			<label><input type="radio" name="q2" value="c"> It becomes terminal with an <code>orphaned</code> outcome.</label>
+			<p class="quiz-explain">There is no “line after the effect” unless the phase committed it. The rerun must be safe or reconcilable.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. What is a memo for?</legend>
+			<label><input type="radio" name="q3" value="a"> A small first-writer-wins value that survives reruns, such as “already printed” or a receipt ID.</label>
+			<label><input type="radio" name="q3" value="b"> A replacement for the terminal outcome.</label>
+			<label><input type="radio" name="q3" value="c"> A cross-conversation cache shared by every task.</label>
+			<p class="quiz-explain">Memos are task-scoped, small, and dropped at terminal. Use a document for bulk progress.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>4. You need to wait 10 minutes between two steps. What should you do?</legend>
+			<label><input type="radio" name="q4" value="a"> <code>await new Promise(r =&gt; setTimeout(r, 600_000))</code> inside the phase.</label>
+			<label><input type="radio" name="q4" value="b"> Use <code>setTimer()</code> and keep the invocation open.</label>
+			<label><input type="radio" name="q4" value="c"> End the phase with <code>sleepUntil()</code> and put the next step in a new phase.</label>
+			<p class="quiz-explain">Sleeping stores the deadline and releases the invocation. A timeout or foreground timer holds the process and does not survive a restart.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

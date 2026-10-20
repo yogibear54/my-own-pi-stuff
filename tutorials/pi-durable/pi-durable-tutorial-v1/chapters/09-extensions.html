@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Extensions, Tools &amp; Hooks · Pi Durable</title>
+<meta name="description" content="Compose Pi Durable agents from named extensions: prompt sections, durable tools, hooks, wrappers, nested calls, and per-conversation configuration.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="extensions" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 09 · Advanced</p>
+	<h1>Extensions, tools &amp; hooks</h1>
+	<p class="lede">An extension is a named bundle of behavior: prompt sections, tools, hooks, wrappers, and tasks. The registry is code the host installs; the conversation stores names. That split is what makes reload, restart, and per-conversation configuration predictable.</p>
+	<div class="article-meta">
+		<span>⏱ 22 min read</span>
+		<span>Level: advanced</span>
+		<span>Includes nested calls</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>How extensions and the registry work</li>
+			<li>The complete tool contract and its three result channels</li>
+			<li>How to gate, rewrite, or wrap tools with hooks</li>
+			<li>How nested tool calls differ from model-issued calls</li>
+			<li>How to configure one conversation without changing the host</li>
+		</ul>
+	</section>
+
+	<h2 id="extension">An extension is a named bundle</h2>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">extension.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import {
+	createRegistry,
+	defineExtension,
+	defineTool,
+	hook,
+	section,
+	ToolTask,
+} from "@earendil-works/pi-durable";
+import { CodingTools } from "@earendil-works/pi-durable/tools";
+
+const Coding = defineExtension({
+	name: "coding",
+	sections: [
+		section("preamble", () =&gt; "You are a concise coding assistant.", { tag: false }),
+	],
+	hooks: [
+		hook(ToolTask, {
+			beforeTool: (call) =&gt;
+				call.name === "bash" &amp;&amp; isDangerous(call.arguments)
+					? { block: "Needs approval" }
+					: undefined,
+		}),
+	],
+});
+
+const registry = createRegistry();
+registry.install(CodingTools);
+registry.install(Coding);</code></pre>
+	</div>
+
+	<p>An extension may declare <code>tools</code>, <code>sections</code>, <code>hooks</code>, <code>wraps</code>, and <code>tasks</code>. By default, every conversation selects every installed extension, in install order. A conversation stores the selected extension names in <code>pi.agent</code>.</p>
+
+	<h3 id="registry">The registry</h3>
+	<ul>
+		<li><code>registry.install(extension)</code> registers it. Installing the same <strong>name</strong> again replaces it in place, in one step.</li>
+		<li><code>registry.uninstall(extension)</code> removes the installed extension with that name, whichever object it is.</li>
+		<li>Nothing in the registry is stored. A new process must install the extensions again before pending tasks can resume.</li>
+		<li>A later extension’s tool with the same name replaces an earlier one where both are selected.</li>
+	</ul>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">Install before you open</p>
+		<p>On a restart, install the extensions before <code>Harness.open()</code> when possible. Pending tasks of an extension’s <code>tasks</code> resume once it is installed, but an open Harness will treat missing definitions as blocked until the registry changes.</p>
+	</div>
+
+	<h2 id="tools">The tool contract</h2>
+	<figure class="diagram">
+		<span class="diagram-label">One tool call, one task</span>
+		<div class="flow">
+			<div class="node node--accent"><strong>validate</strong><span>TypeBox arguments</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node"><strong>commit intent</strong><span>arguments + replay policy</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--amber"><strong>execute()</strong><span>the external effect</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--violet"><strong>commit result</strong><span>output / structured / details</span></div>
+		</div>
+		<figcaption>A crash after the intent and before the result is the replay decision: <code>replay: "safe"</code> reruns with the stored arguments; otherwise the model gets an <code>interrupted</code> error result with the output committed so far.</figcaption>
+	</figure>
+
+	<p>A tool is a durable task per call. The Harness validates the arguments before <code>execute()</code>, commits the intent, runs the call, and commits the result. If the process dies mid-call, the replay policy decides what happens next.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">tool.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { Type } from "@earendil-works/pi-ai";
+import { defineTool } from "@earendil-works/pi-durable";
+
+const lines = defineTool({
+	name: "lines",
+	description: "Count the lines of a file",
+	parameters: Type.Object({ path: Type.String() }),
+	structuredOutputSchema: Type.Object({ lines: Type.Number() }),
+	replay: "safe",
+	execute: async (args, api, ctx) =&gt; {
+		const text = await readText(api, args.path, ctx);
+		const count = text.split("\n").length;
+		return {
+			output: [{ type: "text", text: `${count} lines` }],
+			structuredOutput: { lines: count },
+			details: { path: args.path },
+		};
+	},
+});</code></pre>
+	</div>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Field</th><th>Purpose</th></tr></thead>
+			<tbody>
+				<tr><td><code>name</code> / <code>description</code></td><td>What the model sees. Keep the description operational, not marketing.</td></tr>
+				<tr><td><code>parameters</code></td><td>TypeBox schema. Arguments are validated before execution.</td></tr>
+				<tr><td><code>replay</code></td><td><code>"safe"</code> reruns after a crash; <code>"unsafe"</code> (default) returns an interrupted error result.</td></tr>
+				<tr><td><code>callers</code></td><td><code>["model"]</code>, <code>["tools"]</code>, or both. Controls who may invoke it.</td></tr>
+				<tr><td><code>deferred</code></td><td>Hide from the model until <code>modelTools</code> or <code>control.addTools</code> loads it.</td></tr>
+				<tr><td><code>structuredOutputSchema</code></td><td>Validates the value programs receive. Required if the tool declares it.</td></tr>
+				<tr><td><code>execute</code></td><td>Receives args, a tool API, and a context. Throw for an error result.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h3 id="channels">Three result channels</h3>
+	<div class="card-grid">
+		<article class="card">
+			<span class="card-kicker">output</span>
+			<h3>For the model</h3>
+			<p>Text, images, or content parts. If omitted, the retained text from <code>api.output()</code> becomes the output.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">structuredOutput</span>
+			<h3>For programs</h3>
+			<p>The typed value nested calls and code-mode scripts receive. Validated against the schema; a schema tool’s error result keeps its own value.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">details</span>
+			<h3>For UIs</h3>
+			<p>Arbitrary JSON stored with the result for rendering. It is not sent to the model and not returned to programs.</p>
+		</article>
+	</div>
+
+	<p>The transcript stores only <code>output</code> and <code>details</code>. The structured value is kept in the task record until the caller settles, so programs can consume it without duplicating the model-facing text.</p>
+
+	<h3 id="output">Streaming output and limits</h3>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">count.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const count = defineTool({
+	name: "count",
+	description: "Count from 1 to n",
+	parameters: Type.Object({ n: Type.Number() }),
+	execute: async (args, api) =&gt; {
+		for (let i = 1; i &lt;= args.n; i++) api.output(`${i}\n`);
+		return {};
+	},
+});</code></pre>
+	</div>
+
+	<p>Running output becomes the result when <code>execute()</code> returns no <code>output</code>. Output is bounded (default about 50 KiB and 2,000 lines, head-retained; a tool can set <code>retain: "tail"</code>) with an optional spill file. Progress is committed at a throttled interval. <code>api.retainedOutput()</code> reads the bounded text the model will see.</p>
+
+	<h3 id="builtins">Built-in tools</h3>
+	<p><code>@earendil-works/pi-durable/tools</code> provides <code>read</code>, <code>write</code>, <code>edit</code>, <code>bash</code>, and <code>powershell</code>, plus the <code>CodingTools</code> extension with all of them. They touch files and processes only through the call’s <code>ExecutionEnv</code>:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">coding-tools.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { CodingTools } from "@earendil-works/pi-durable/tools";
+
+const env = ({ cwd = process.cwd() }) =&gt; new NodeExecutionEnv({ cwd });
+
+const harness = await Harness.open(storage, {
+	models,
+	registry,
+	env,
+}, ctx);</code></pre>
+	</div>
+
+	<p><code>read</code> returns an image as an image block when the model supports images. Without an image processor it sends PNG, JPEG, GIF, and WebP within the model’s limits as-is, and refuses larger/other formats. With <code>createCodingTools({ images })</code>, images are oriented, converted, and shrunk. The Photon processor is optional and only loaded when imported.</p>
+
+	<h2 id="hooks">Hooks: observe or adjust built-ins</h2>
+	<p>Hooks are registered by an extension and apply only in conversations that select it. They run around the built-in tasks.</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Task</th><th>Hook</th><th>Can do</th></tr></thead>
+			<tbody>
+				<tr><td rowspan="4"><code>GenerationTask</code></td><td><code>beforeRequest</code></td><td>Replace the messages of one request attempt.</td></tr>
+				<tr><td><code>afterResponse</code></td><td>Observe every terminal provider message.</td></tr>
+				<tr><td><code>onYield</code></td><td>Continue the run with another user message.</td></tr>
+				<tr><td><code>afterTools</code></td><td>Run once a round’s tools are done.</td></tr>
+				<tr><td rowspan="2"><code>ToolTask</code></td><td><code>beforeTool</code></td><td>Block the call or rewrite arguments. A throw blocks.</td></tr>
+				<tr><td><code>afterTool</code></td><td>Replace the result, for example to redact output.</td></tr>
+				<tr><td><code>CompactionTask</code></td><td><code>beforeCompact</code></td><td>Decline or supply your own summary.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">guard.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const Guard = defineExtension({
+	name: "guard",
+	hooks: [
+		hook(GenerationTask, {
+			onYield: (answer) =&gt;
+				needsMoreWork(answer) ? { continue: "Keep going." } : undefined,
+		}),
+		hook(ToolTask, {
+			beforeTool: (call) =&gt;
+				call.name === "bash" ? { block: "bash is disabled here" } : undefined,
+			afterTool: (call, result) =&gt;
+				call.name === "read" ? redactSecrets(result) : undefined,
+		}),
+	],
+});</code></pre>
+	</div>
+
+	<p>If an <code>afterTool</code> hook redacts a schema tool’s <code>output</code>, redact its <code>structuredOutput</code> too. Programs read the structured value, not the model text.</p>
+
+	<h2 id="nested">Nested tool calls</h2>
+	<p>A tool can call another tool with <code>api.executeTool()</code>. This is how code mode and MCP bridges work. The nested call is its own durable <code>pi.tool</code> task, owned by the caller:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">nested.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const testsPass = defineTool({
+	name: "tests_pass",
+	description: "Run the test suite and say whether it passed",
+	parameters: Type.Object({}),
+	execute: async (_args, api, ctx) =&gt; {
+		const run = await api.executeTool(
+			"bash",
+			{ command: "npm test" },
+			ctx,
+			{ progress: false },
+		);
+		const exitCode = (run.structuredOutput as { exitCode: number } | undefined)?.exitCode;
+		return {
+			output: [{ type: "text", text: exitCode === 0 ? "passed" : "failed" }],
+		};
+	},
+});</code></pre>
+	</div>
+
+	<ul>
+		<li>The caller gets <code>taskId</code>, <code>structuredOutput</code>, <code>details</code>, <code>diagnostics</code>, <code>usage</code>, and <code>isError</code> — not the model-facing output.</li>
+		<li>Hooks see <code>call.parent</code>, so a guard can treat scripted calls differently.</li>
+		<li>A blocked, invalid, failed, or aborted nested call returns an error result; <code>executeTool()</code> itself rejects after the caller ends or the Harness closes.</li>
+		<li>Each nested call has a key, by default its position. A replay-safe caller that reruns and calls in the same order reattaches to its existing nested calls instead of starting them again.</li>
+		<li>A caller that is not replay-safe never reruns; after a restart, its unfinished nested calls are abandoned. A tool’s children created with <code>api.createTask()</code> get the same treatment.</li>
+		<li>Nested results are kept in the caller’s task documents only until the caller settles. The nested task keeps a small receipt.</li>
+	</ul>
+
+	<h2 id="callers">Who may call a tool</h2>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">callers.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { Type } from "@earendil-works/pi-ai";
+
+// Scripts cannot start scripts.
+const codemode = defineTool({
+	name: "codemode",
+	description: "Run a JavaScript program that calls tools.",
+	parameters: Type.Object({ code: Type.String() }),
+	callers: ["model"],
+	execute: async ({ code }, api) =&gt; ({ output: [{ type: "text", text: code }] }),
+});
+
+// Never offered to the model; scripts may call it.
+const search = defineTool({
+	name: "mcp__github__search",
+	description: "Search GitHub issues.",
+	parameters: Type.Object({ query: Type.String() }),
+	callers: ["tools"],
+	execute: async ({ query }) =&gt; ({ output: [{ type: "text", text: query }] }),
+});
+
+// Offer the model only codemode; scripts can still call read and bash.
+await root.configure({ modelTools: [codemode] }, ctx);
+
+// Offer everything except bash to the model.
+await root.configure({ modelTools: { remove: [bashTool] } }, ctx);</code></pre>
+	</div>
+
+	<p><code>conversation.agent()</code> resolves both lists: <code>tools</code> (enabled at all) and <code>callable</code> (what nested calls may resolve), plus <code>modelTools</code> (what the model is offered). <code>modelTools</code> can narrow but cannot add a tool that <code>tools</code> does not enable.</p>
+
+	<p>A <code>deferred: true</code> tool is not offered to the model until it is loaded, though other tools can call it any time. The <code>tool_search</code> extension provides a search tool that loads matches with <code>control.addTools</code>. Loaded tools stay offered on that branch, including after compaction.</p>
+
+	<h2 id="wraps">Wrappers</h2>
+	<p><code>wrapTool()</code> decorates whichever tool won by name; <code>wrapSection()</code> does the same for sections. This is the right place for cross-cutting timing, logging, or redaction that should apply regardless of which extension provided the tool.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">timing.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const Timing = defineExtension({
+	name: "timing",
+	wraps: [
+		wrapTool(createBashTool(), (bash) =&gt; ({
+			...bash,
+			execute: (args, api, ctx) =&gt; timed(() =&gt; bash.execute(args, api, ctx)),
+		})),
+	],
+});</code></pre>
+	</div>
+
+	<h2 id="agent">Per-conversation agent configuration</h2>
+	<p>Each conversation stores what it runs with in <code>pi.agent</code>. <code>configure()</code> changes it in one commit. Unset fields follow the host; <code>null</code> clears a field back to the host default.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">configure.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await root.configure(
+	{
+		model: { provider: "openai", modelId: "gpt-6-sol" },
+		thinkingLevel: "high",
+		extensions: { remove: [Coding] }, // or an array to select exactly these, in order
+		tools: [readTool, bashTool],       // or { remove: [...] }
+		modelTools: [readTool],            // of those, offer the model only read
+		instructions: "Only read; never edit files.",
+		cwd: "/work/repo",
+	},
+	ctx,
+);
+
+await root.configure({ tools: null }, ctx); // back to the host default
+const agent = await root.agent(ctx);</code></pre>
+	</div>
+
+	<p>Extensions and tools are stored by name, so a stored name outlives its code. After an extension is uninstalled, conversations that select it simply stop getting it until it is installed again. A task-owned conversation starts as a copy of its owner’s agent; a fork starts with the agent its parent had at the fork entry.</p>
+
+	<h2 id="reload">Reload semantics</h2>
+	<p>Installing an extension with an installed name replaces it in place. Work that already started keeps the code it took:</p>
+	<ul>
+		<li>a running tool call finishes under its old implementation;</li>
+		<li>each task phase resolves hooks and the agent once, at the phase’s start;</li>
+		<li>the next phase, request, or call uses the new code;</li>
+		<li>after a restart, install the extensions again; pending tasks resume once their definitions are installed.</li>
+	</ul>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">The test for “is this durable?”</p>
+		<p>If the process dies now, what does the next process need to re-create this behavior? Code comes from the registry; choices come from <code>pi.agent</code>; state comes from entries, documents, and task checkpoints. If your feature depends on a closure variable, it is not durable yet.</p>
+	</div>
+
+	<h2 id="next">Next: code mode</h2>
+	<p>Nested calls are the primitive. Code mode is the big application: the model writes one JavaScript program that calls many tools, and the whole script survives a restart. Chapter 10 opens the sandbox and the journal.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. You install a new extension object with the same name as an installed one. What happens?</legend>
+			<label><input type="radio" name="q1" value="a"> Both are installed; tools merge.</label>
+			<label><input type="radio" name="q1" value="b"> It replaces the installed one in place; running work keeps its old code.</label>
+			<label><input type="radio" name="q1" value="c"> The Harness throws and must be reopened.</label>
+			<p class="quiz-explain">Name is identity for replacement. A running phase finishes on the code it started with; the next phase uses the new code.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. Which channel do code-mode scripts read from a tool?</legend>
+			<label><input type="radio" name="q2" value="a"> <code>output</code>, the text meant for the model.</label>
+			<label><input type="radio" name="q2" value="b"> <code>details</code>, the UI metadata.</label>
+			<label><input type="radio" name="q2" value="c"> <code>structuredOutput</code> (or the bounded output when the tool has no schema).</label>
+			<p class="quiz-explain">Programs get the structured value. The model-facing output stays in the transcript.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. A tool without <code>replay: "safe"</code> crashes during <code>execute()</code>. What does the model get after restart?</legend>
+			<label><input type="radio" name="q3" value="a"> An <code>interrupted</code> error result with the output committed so far.</label>
+			<label><input type="radio" name="q3" value="b"> A silent rerun of the tool.</label>
+			<label><input type="radio" name="q3" value="c"> A terminal <code>completed</code> result with no output.</label>
+			<p class="quiz-explain">Unsafe tools are not rerun. Mark a tool safe only when rerunning is genuinely idempotent.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>4. You want the model to see only <code>read</code>, while tools may still call <code>bash</code>. What do you configure?</legend>
+			<label><input type="radio" name="q4" value="a"> <code>tools: [read]</code></label>
+			<label><input type="radio" name="q4" value="b"> Keep <code>tools</code> including both; set <code>modelTools: [read]</code>.</label>
+			<label><input type="radio" name="q4" value="c"> <code>callers: ["model"]</code> on bash.</label>
+			<p class="quiz-explain"><code>tools</code> decides what is enabled; <code>modelTools</code> narrows what the model is offered. Nested calls still resolve among <code>callable</code>.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

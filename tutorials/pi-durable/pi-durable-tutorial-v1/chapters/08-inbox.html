@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Submissions &amp; the Inbox · Pi Durable</title>
+<meta name="description" content="What happens when the user keeps typing: steers, follow-ups, writes, rejections, request IDs, and handoff in Pi Durable.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="inbox" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 08 · Core runtime</p>
+	<h1>Submissions &amp; the inbox</h1>
+	<p class="lede">A conversation is busy while a run is working. That is normal. The interesting design question is what happens to everything the user sends during that window — and how you avoid answering the same request twice.</p>
+	<div class="article-meta">
+		<span>⏱ 17 min read</span>
+		<span>Level: core</span>
+		<span>Interactive lab</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>The difference between an input and a write</li>
+			<li>How follow-ups, steers, and rejections behave while busy</li>
+			<li>When a submission is placed and what “done” means</li>
+			<li>How <code>requestId</code> makes retries exactly-once</li>
+			<li>How reset, handoff, and failed runs interact with the queue</li>
+		</ul>
+	</section>
+
+	<h2 id="two-kinds">Two kinds of submission</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th></th><th><code>type: "input"</code></th><th><code>type: "write"</code></th></tr></thead>
+			<tbody>
+				<tr><td>What it does</td><td>Places a user message and may start a run.</td><td>Appends an entry without asking the model anything.</td></tr>
+				<tr><td>Statuses</td><td><code>queued → placed → done</code> or <code>unanswered</code></td><td><code>queued → done</code> or <code>unanswered</code></td></tr>
+				<tr><td>Answer</td><td>An entry ID for the assistant answer.</td><td>An entry ID for the written entry.</td></tr>
+				<tr><td>Busy behavior</td><td>Follow-up (default), steer, or reject.</td><td>Display-only writes append immediately; model-affecting writes wait for a boundary.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p><code>wait()</code> resolves when the submission is settled. <code>abort()</code> withdraws a queued submission and returns <code>"aborted"</code>; it returns <code>"already_placed"</code> if it was too late, or <code>"settled"</code> if it already finished.</p>
+
+	<h2 id="busy">A busy conversation queues</h2>
+	<p>A run is active from the placement of an input to its final answer. While it is active, the conversation is busy. New inputs go to <code>pi.inbox</code>, a conversation document:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">busy.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">// Default: a follow-up, placed when the current run answers.
+await root.submit({ type: "input", content: "Also run the tests" }, ctx);
+
+// Join the running work after the current tool round.
+await root.submit(
+	{ type: "input", content: "Use pnpm, not npm", whenBusy: "steer" },
+	ctx,
+);
+
+// Refuse instead of queueing. Throws ConversationBusy.
+await root.submit(
+	{ type: "input", content: "Only if idle", whenBusy: "reject" },
+	ctx,
+);
+
+// A passive write.
+await root.submit(
+	{ type: "write", entry: { kind: "app.note", data: "user opened a file" } },
+	ctx,
+);</code></pre>
+	</div>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Mode</th><th>When it is placed</th><th>What it does</th></tr></thead>
+			<tbody>
+				<tr><td><strong>follow-up</strong> (default)</td><td>When the current run answers, at the final boundary.</td><td>Starts the next run.</td></tr>
+				<tr><td><strong>steer</strong></td><td>After the current tool round.</td><td>Joins the running work as a user message.</td></tr>
+				<tr><td><strong>reject</strong></td><td>Never.</td><td>Throws <code>ConversationBusy</code>; nothing is admitted.</td></tr>
+				<tr><td><strong>write</strong>, display-only</td><td>Immediately, even mid-run.</td><td>Appends an entry that changes nothing the model sees.</td></tr>
+				<tr><td><strong>write</strong>, model-affecting</td><td>Next boundary.</td><td>Appends an entry with <code>model</code>, <code>head</code>, or <code>edits</code>.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>By default, one queued item is placed per turn. <code>settings.steeringMode: "all"</code> and <code>settings.followUpMode: "all"</code> place every queued item at once. The settings are read at each boundary, so a host can change them live.</p>
+
+	<h2 id="lab">Lab: keep typing</h2>
+	<p>Start a run, then queue a follow-up, a steer, a write, and a rejection. Release the answer and watch the boundary. The write appears immediately; the inputs wait for the next run.</p>
+
+	<div data-demo="inbox"></div>
+
+	<h2 id="writes">Display-only writes are special</h2>
+	<p>A write with only <code>kind</code> and <code>data</code> changes nothing the model sees. Pi Durable appends it at once and settles it <code>done</code>, even while the conversation is busy, so a chat message shows the moment it is sent.</p>
+	<p>Because it is immediate, it can appear ahead of previously queued inputs that are still waiting. The one exception is a queued reset: the write waits behind it, so the reset cannot hide the write. A write with <code>model</code>, <code>head</code>, or <code>edits</code> waits for the next boundary like a steer.</p>
+
+	<h2 id="input-entry">Inputs can be placed as your own entry kind</h2>
+	<p>An input is normally a <code>pi.user</code> entry. Pass <code>entry</code> to place it as an application kind while still sending <code>content</code> to the model as the user message:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">mention.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await root.submit(
+	{
+		type: "input",
+		content: "ann: can you check the build?",
+		entry: {
+			kind: "chat.mention",
+			data: { author: "ann", text: "can you check the build?" },
+		},
+	},
+	ctx,
+);
+// Placed as chat.mention { author, text } with model: [user "ann: ..."].
+// The kind must not start with "pi.".</code></pre>
+	</div>
+
+	<p>It behaves like any other input: it starts a run, steers, follows up, or rejects, and it is answered. While queued, its inbox item carries the entry.</p>
+
+	<h2 id="request-id">Exactly-once admission with requestId</h2>
+	<p>A <code>requestId</code> is scoped to the conversation. Submitting again with the same ID returns the existing submission instead of admitting a second one. This is the simplest way to make a retry after a timeout safe.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">idempotent-submit.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const first = await root.submit(
+	{ type: "input", content: "Hello", requestId: "greeting-1" },
+	ctx,
+);
+
+// After a restart, the same request ID finds the same submission.
+const again = await root.submit(
+	{ type: "input", content: "Hello", requestId: "greeting-1" },
+	ctx,
+);
+// again.id === first.id</code></pre>
+	</div>
+
+	<p>The request ID deduplicates <strong>admission</strong>, not the model’s behavior. If the first submission was admitted and then failed, the second call returns that same failed submission; it does not magically retry. Use a new request ID to create a new attempt, and make the new attempt’s semantics explicit.</p>
+
+	<div class="callout callout--insight">
+		<p class="callout-title">Reacquire after reconnect</p>
+		<p>A browser or CLI reconnecting after a crash should reacquire by ID: <code>const submission = await harness.submission(id, ctx)</code>, then <code>wait()</code>. It should not resubmit unless it wants a new attempt. The same pattern works for a webhook handler that may be called twice.</p>
+	</div>
+
+	<h2 id="boundary">What a boundary is</h2>
+	<p>A boundary is a point where the run can place queued work without corrupting a turn:</p>
+	<ul>
+		<li>after a tool round, before the next model request (steers);</li>
+		<li>when the run answers (follow-ups and the next run);</li>
+		<li>when a reset is placed, which ends the current run;</li>
+		<li>when a compaction summary is placed.</li>
+	</ul>
+	<p>A queued reset holds back display-only writes. A queued write with model content waits like a steer. The exact ordering is deterministic: the Session commits the boundary as one write set.</p>
+
+	<h2 id="reset">Reset and handoff</h2>
+	<p><code>reset()</code> admits a <code>pi.reset</code> entry with <code>head: "self"</code>. While busy, it is queued like a write. When placed during a tool round, the current run ends. A tool can request the same with <code>control: { handoff: "..." }</code>.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">handoff.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await root.reset("We were fixing the flaky login test. Continue.", ctx);
+
+// Or from a tool result:
+return {
+	output: [{ type: "text", text: "Handing off to a fresh context." }],
+	control: { handoff: "Continue from the failing test in auth.test.ts." },
+};</code></pre>
+	</div>
+
+	<h2 id="failed-run">When a run fails</h2>
+	<p>If a run fails with <code>model_error</code> or <code>no_model</code>, queued inputs behind it wait until the next input arrives by default. <code>settings.afterFailedRun</code> changes that:</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Value</th><th>Behavior</th></tr></thead>
+			<tbody>
+				<tr><td><code>"keep"</code> (default)</td><td>Inputs stay queued until the next input or queued write places them.</td></tr>
+				<tr><td><code>"continue"</code></td><td>The next run starts with the queued inputs, as after an answer.</td></tr>
+				<tr><td><code>"withdraw"</code></td><td>The queued inputs settle <code>unanswered</code> with reason <code>run_failed</code>.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>The setting is read at each use, so a host can expose it. It does not affect a queued reset or display-only writes. A failed run’s own input settles with the failure reason and detail; the queue policy is about what was behind it.</p>
+
+	<h2 id="inbox-doc">The inbox is observable state</h2>
+	<p><code>pi.inbox</code> holds the queue as a document. A UI can render it directly, including each item’s mode and entry override. The view also exposes <code>pi.live</code> for the current run and <code>pi.usage</code> for spend.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">inbox-view.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { InboxDoc } from "@earendil-works/pi-durable";
+
+const inbox = await harness.snapshot(InboxDoc, root.id, ctx);
+for (const item of inbox?.items ?? []) {
+	console.log(item.id, item.mode, item.entry?.kind);
+}</code></pre>
+	</div>
+
+	<h2 id="patterns">Patterns</h2>
+	<div class="card-grid two">
+		<article class="card">
+			<span class="card-kicker">Chat UI</span>
+			<h3>Send, then render the write</h3>
+			<p>Use a display-only write for the user’s chat bubble so it appears instantly. Use an input for the model turn. The two can share a request ID if you need to correlate them.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Webhook</span>
+			<h3>requestId = delivery ID</h3>
+			<p>Use the provider’s event ID as the request ID. A duplicate delivery finds the original submission and does not start a second run.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Long-running agent</span>
+			<h3>Steer, don’t restart</h3>
+			<p>When the user corrects course mid-run, steer. A follow-up starts a new run after the answer; a steer joins the current work after the tool round.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Approval flow</span>
+			<h3>Reject when busy</h3>
+			<p>If the product cannot accept a second request while a run is active, use <code>whenBusy: "reject"</code> and show a clear “busy” state instead of silently queueing.</p>
+		</article>
+	</div>
+
+	<h2 id="next">Next: composition</h2>
+	<p>You now have the core runtime: transcripts, documents, tasks, recovery, and the inbox. Chapter 9 starts composing behavior with extensions, tools, hooks, and per-conversation agent configuration.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>1. The user sends an input while the conversation is busy, with no <code>whenBusy</code>. What happens?</legend>
+			<label><input type="radio" name="q1" value="a"> It is placed immediately and interrupts the run.</label>
+			<label><input type="radio" name="q1" value="b"> It throws <code>ConversationBusy</code>.</label>
+			<label><input type="radio" name="q1" value="c"> It queues as a follow-up and starts the next run when the current one answers.</label>
+			<p class="quiz-explain">Follow-up is the default. Use <code>steer</code> to join the current run, or <code>reject</code> to refuse.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>2. Which write is appended immediately, even mid-run?</legend>
+			<label><input type="radio" name="q2" value="a"> A write with only <code>kind</code> and <code>data</code>.</label>
+			<label><input type="radio" name="q2" value="b"> A write with a <code>head</code>.</label>
+			<label><input type="radio" name="q2" value="c"> A write with <code>model</code> messages.</label>
+			<p class="quiz-explain">Display-only writes change nothing the model sees, so they do not need a boundary. They still wait behind a queued reset.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>3. What does a duplicate <code>requestId</code> guarantee?</legend>
+			<label><input type="radio" name="q3" value="a"> The model produces the same answer.</label>
+			<label><input type="radio" name="q3" value="b"> The original submission is returned instead of admitting a second one.</label>
+			<label><input type="radio" name="q3" value="c"> The submission is retried automatically if it failed.</label>
+			<p class="quiz-explain">It deduplicates admission. A failed submission stays failed; use a new request ID for a new attempt.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>4. A run fails with <code>model_error</code> and two inputs are queued behind it. With the default <code>afterFailedRun</code>, what happens?</legend>
+			<label><input type="radio" name="q4" value="a"> The queued inputs are answered by a fallback model.</label>
+			<label><input type="radio" name="q4" value="b"> They are withdrawn immediately.</label>
+			<label><input type="radio" name="q4" value="c"> They stay queued until the next input or queued write places them.</label>
+			<p class="quiz-explain">The default is <code>"keep"</code>. <code>"continue"</code> starts the next run with them; <code>"withdraw"</code> settles them <code>run_failed</code>.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

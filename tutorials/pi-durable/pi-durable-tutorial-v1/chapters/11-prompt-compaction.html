@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prompt, Agent &amp; Compaction · Pi Durable</title>
+<meta name="description" content="Build a stable system prompt, change agent settings safely, and keep long Pi Durable conversations inside the context window.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="prompt-compaction" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 11 · Advanced</p>
+	<h1>Prompt, agent &amp; compaction</h1>
+	<p class="lede">The prompt is rebuilt from selected sections before every request. Compaction is a durable task that shrinks what the model sees without deleting history. Both are designed around one constraint: keep the provider’s prompt cache warm, and keep the conversation inside the window.</p>
+	<div class="article-meta">
+		<span>⏱ 18 min read</span>
+		<span>Level: advanced</span>
+		<span>Interactive calculator</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>How prompt sections render and how positional system entries work</li>
+			<li>Why the first system message matters for prompt caching</li>
+			<li>How to configure the agent per conversation</li>
+			<li>When compaction runs, what it writes, and what it costs</li>
+			<li>How to tune thresholds per model</li>
+		</ul>
+	</section>
+
+	<h2 id="sections">The prompt is a set of sections</h2>
+	<p>A section is a named function. It sees the resolved agent, the environment built for the request, and committed documents. Returning <code>undefined</code> omits the section.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">sections.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { defineExtension, section } from "@earendil-works/pi-durable";
+
+const Coding = defineExtension({
+	name: "coding",
+	sections: [
+		section("preamble", () =&gt; "You are a concise coding assistant.", { tag: false }),
+		section("cwd", (input) =&gt; input.env?.cwd),
+		section("rules", () =&gt; "Never edit files without reading them first."),
+	],
+});</code></pre>
+	</div>
+
+	<p>By default a section is wrapped in an XML-like tag named after it:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">rendered prompt</span><span class="code-lang">text</span></div>
+<pre><code class="language-text">You are a concise coding assistant.
+
+&lt;cwd&gt;
+/work/repo
+&lt;/cwd&gt;
+
+&lt;rules&gt;
+Never edit files without reading them first.
+&lt;/rules&gt;</code></pre>
+	</div>
+
+	<p>A conversation’s <code>instructions</code> render last as the reserved section <code>instructions</code>. Do not use that name for your own section. An extension can also wrap a section by name with <code>wrapSection()</code>.</p>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">Do not make every section dynamic</p>
+		<p>A section that returns something different every time — the current time, a random ID, a changing file listing — defeats provider prompt caching. Keep the stable parts stable; put volatile context in a tool result or a user message.</p>
+	</div>
+
+	<h2 id="system-entries">Positional system entries</h2>
+	<p>Prompt and tool changes are stored as positional <code>pi.system</code> entries, not as a single rewritten system message. Each entry carries a patch: named sections added or removed, tools added or removed. Replaying all system entries in order yields the effective prompt and tool set.</p>
+	<p>Pi Durable writes <code>content: ""</code> on the message and puts everything in named sections, so a change to one section does not rewrite the whole prompt. Only what changed is sent again. The first system message is promoted to the front when only user messages precede it, or when it is the baseline after a reset/compaction. That is what keeps Anthropic/OpenAI prompt caches warm across later tool changes.</p>
+
+	<h2 id="configure">Agent configuration, revisited</h2>
+	<p><code>pi.agent</code> stores the model, thinking level, extension names, tool names, model-tool narrowing, instructions, and <code>cwd</code>. <code>configure()</code> changes it in one commit. Unset fields follow the host; <code>null</code> clears a field back to the host default.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">agent.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">await root.configure(
+	{
+		model: { provider: "openai", modelId: "gpt-6-sol" },
+		thinkingLevel: "high",
+		extensions: { remove: [Coding] }, // or an array to select exactly these
+		tools: [readTool, bashTool],
+		modelTools: [readTool],            // the model sees read; tools may still call bash
+		instructions: "Only read; never edit files.",
+		cwd: "/work/repo",
+	},
+	ctx,
+);
+
+const agent = await root.agent(ctx);
+console.log(agent.tools.map((tool) =&gt; tool.name));
+console.log(agent.callable.map((tool) =&gt; tool.name));</code></pre>
+	</div>
+
+	<p>The model, prompt, and offered tools of a request are fixed when it is prepared; a change applies from the next request. Tool calls and hooks use the agent as their phase resolves it, and the environment is built from the current <code>cwd</code> at each use, so a directory or extension change can reach calls the model already made.</p>
+
+	<h2 id="compaction">Compaction: shrink what the model sees</h2>
+	<p>A compaction summarizes older entries and appends a <code>pi.compaction</code> entry. The summary is a user message; the entry’s <code>head</code> is the first entry kept verbatim. Older entries remain in storage.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">compact.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const taskId = await root.compact("Keep the failing test names", ctx);
+const settled = await harness.waitForTask(taskId, ctx);
+
+if (settled.state.outcome.status === "completed") {
+	const { submissionId } = settled.state.outcome.result;
+	if (submissionId !== undefined) {
+		const placed = await (await harness.submission(submissionId, ctx))!.wait(ctx);
+		console.log(placed.status); // "done", or "unanswered" with reason "stale"
+	}
+}</code></pre>
+	</div>
+
+	<p>The conversation keeps working while the summary is made. When idle, the summary is placed at once; when busy, it is queued as a write submission and placed at the next boundary. A summary that would cut before the start of the current context settles <code>stale</code>; when several are in flight, the furthest cut stays in effect.</p>
+
+	<h2 id="auto">Automatic compaction</h2>
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">settings.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">settings: {
+	compaction: {
+		enabled: true,
+		reserveTokens: 16_384,
+		keepRecentTokens: 20_000,
+		backgroundTokens: 32_768,
+		modelOverrides: {
+			"local/small-32k": {
+				reserveTokens: 4_096,
+				keepRecentTokens: 8_000,
+				backgroundTokens: 4_096,
+			},
+		},
+	},
+}</code></pre>
+	</div>
+
+	<p>The token estimate uses the newest assistant usage plus an estimate of later messages. The thresholds are:</p>
+	<ul>
+		<li><strong>blocking:</strong> used &gt; <code>contextWindow - reserveTokens</code>. The generation waits for a compaction before sending the request. If the compaction fails, the generation fails with <code>model_error</code> and does not send a doomed request.</li>
+		<li><strong>background:</strong> used &gt; <code>contextWindow - reserveTokens - backgroundTokens</code> and <code>backgroundTokens &gt; 0</code>. A conversation-owned compaction starts, but the request does not wait.</li>
+		<li><strong>overflow:</strong> the provider rejects the request as too long. Generation compacts and retries once, if enabled and a cut exists.</li>
+	</ul>
+
+	<p><code>modelOverrides</code> is keyed by exact <code>"provider/modelId"</code> and replaces individual fields. One Harness can serve a 32k local model and a 1M remote model without pretending one set of token counts fits both.</p>
+
+	<h2 id="lab">Lab: threshold calculator</h2>
+	<p>Move the window, reserve, keep-recent, background, and used-token values. The bar shows the keep-recent marker, the background threshold, the blocking threshold, and current pressure.</p>
+
+	<div data-demo="compaction"></div>
+
+	<h2 id="semantics">Placement, failure, and cost</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Situation</th><th>Behavior</th></tr></thead>
+			<tbody>
+				<tr><td>Blocking compaction fails</td><td>Generation fails <code>model_error</code> without sending the request; inputs settle <code>unanswered</code>.</td></tr>
+				<tr><td>Nothing to compact / hook declines</td><td>The request proceeds.</td></tr>
+				<tr><td>Background compaction fails</td><td>The failure is kept in <code>pi.live.compactionFailure</code> until a compaction produces a summary.</td></tr>
+				<tr><td>Summary is stale</td><td>The write submission settles <code>unanswered</code> with reason <code>stale</code>; no context change.</td></tr>
+				<tr><td>Manual compaction while busy</td><td>The summary queues and is placed at the next boundary.</td></tr>
+				<tr><td>Abort the conversation</td><td>Ordinary compaction work is aborted; a background compaction survives unless you abort with <code>{ background: true }</code>.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>Every compaction attempt costs one summarization request, even if the summary ends stale. Summarization spend counts in <code>pi.usage</code>. Compaction excludes thinking from the summarization request; replayed thinking is often not in the live context, and including it could make the summary request larger than the context it summarizes.</p>
+
+	<div class="callout callout--danger">
+		<p class="callout-title">Do not compact over uncommitted app edits</p>
+		<p>If you place a context edit or a head while a compaction is summarizing, the summary can cut past it and undo it. Place such writes before compacting, or wait for the compaction to settle.</p>
+	</div>
+
+	<h2 id="watch">Observe it</h2>
+	<p><code>pi.live.compactions</code> lists running compactions with their reason, attempt, blocking flag, and retry backoff. <code>pi.live.compactionFailure</code> keeps the newest failure. Agent events add <code>compaction_start</code> and <code>compaction_end</code> (with an error when it failed). A retry backoff appears only in the snapshot’s <code>compactions</code>, not as a separate event.</p>
+
+	<h2 id="next">Next: composition at scale</h2>
+	<p>You have a prompt, an agent, and a way to keep the window under control. Chapter 12 composes whole conversations: foreground subagents, persistent background teams, and child-task fan-out with fail-fast semantics.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. Why are prompt changes stored as positional <code>pi.system</code> entries?</legend>
+			<label><input type="radio" name="q1" value="a"> To keep the transcript shorter.</label>
+			<label><input type="radio" name="q1" value="b"> To send only what changed and keep provider prompt caches warm.</label>
+			<label><input type="radio" name="q1" value="c"> Because providers cannot accept a normal system message.</label>
+			<p class="quiz-explain">Each entry is a patch. Replaying them yields the current prompt; unchanged sections are not rewritten.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. What does <code>reserveTokens</code> mean?</legend>
+			<label><input type="radio" name="q2" value="a"> How much of the answer is reserved for the model.</label>
+			<label><input type="radio" name="q2" value="b"> How many tokens compaction keeps verbatim.</label>
+			<label><input type="radio" name="q2" value="c"> Headroom below the context window; crossing it triggers a blocking compaction.</label>
+			<p class="quiz-explain">The blocking threshold is <code>contextWindow - reserveTokens</code>. <code>keepRecentTokens</code> is the verbatim retention target.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. A background compaction fails. Where does the failure surface?</legend>
+			<label><input type="radio" name="q3" value="a"> <code>pi.live.compactionFailure</code>, plus a <code>compaction_end</code> event with the error.</label>
+			<label><input type="radio" name="q3" value="b"> It is silently dropped.</label>
+			<label><input type="radio" name="q3" value="c"> The conversation becomes terminal.</label>
+			<p class="quiz-explain">The newest failure stays visible until a compaction produces a summary. Background failures do not fail the generation.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>4. Why use <code>compaction.modelOverrides</code>?</legend>
+			<label><input type="radio" name="q4" value="a"> To change the summarization prompt per model.</label>
+			<label><input type="radio" name="q4" value="b"> To use different token thresholds for models with very different context windows.</label>
+			<label><input type="radio" name="q4" value="c"> To disable compaction for specific conversations.</label>
+			<p class="quiz-explain">The fixed counts rarely suit both 32k and 1M windows. Overrides are keyed by exact <code>provider/modelId</code>.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

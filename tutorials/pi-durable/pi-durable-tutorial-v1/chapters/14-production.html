@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Production Operations · Pi Durable</title>
+<meta name="description" content="Operate Pi Durable in production: error policy, reports, parked tasks, retention, backups, testing, security, and a runbook.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="production" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 14 · Ship it</p>
+	<h1>Production operations</h1>
+	<p class="lede">Durability changes the failure conversation. The process can die and recover; the interesting failures are poison tasks, storage faults, bad effects, and the operational visibility that tells you which one you have. This chapter is the runbook.</p>
+	<div class="article-meta">
+		<span>⏱ 20 min read</span>
+		<span>Level: production</span>
+		<span>Runbook included</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>The three error rules and their blast radius</li>
+			<li>How to read reports and surface parked tasks</li>
+			<li>Retention, backups, and what is safe to delete</li>
+			<li>How to test recovery, not just the happy path</li>
+			<li>The security boundaries you must enforce yourself</li>
+		</ul>
+	</section>
+
+	<h2 id="rules">The three error rules</h2>
+	<div class="card-grid">
+		<article class="card">
+			<span class="card-kicker">Rule 1</span>
+			<h3>A storage error ends the Harness</h3>
+			<p>The call that hit it rejects. Every later call and pending wait rejects with <code>SessionFailed</code>; watches end <code>session_failed</code>; running tasks get their abort signal; <code>onReport</code> gets the error once. Nothing is retried. Reopen.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Rule 2</span>
+			<h3>An invalid read fails only that call</h3>
+			<p>A bad cursor, unknown conversation, or missing historical value throws <code>StorageRequestError</code> and leaves the Harness healthy. This exemption covers <strong>reads only</strong>; a <code>StorageRequestError</code> from <code>commit()</code> or <code>mintId()</code> is fatal.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Rule 3</span>
+			<h3>Your code fails only its own unit</h3>
+			<p>A task phase faults that task; a tool gets an error result; a hook is reported and skipped (<code>beforeTool</code> blocks); a commit callback rolls back; a listener is reported and the others run.</p>
+		</article>
+	</div>
+
+	<figure class="diagram">
+		<span class="diagram-label">Blast radius</span>
+		<div class="flow">
+			<div class="flow-col">
+				<div class="node node--rose"><strong>storage method throws</strong><span>read, write, mintId, close</span></div>
+				<div class="node node--rose"><strong>commit listener throws</strong><span>scheduler/bookkeeping</span></div>
+				<div class="node node--rose"><strong>registry.snapshot() throws</strong><span>cannot schedule</span></div>
+			</div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--rose"><strong>Harness fails and closes</strong><span><code>SessionFailed</code> everywhere</span></div>
+			<div class="flow-arrow">→</div>
+			<div class="node node--amber"><strong>reopen storage</strong><span>commits are atomic; reuse request IDs</span></div>
+		</div>
+		<figcaption>Treat <code>SessionFailed</code> as terminal for the process/object. Retry the <em>open</em>, not the call. A call that threw may or may not have committed.</figcaption>
+	</figure>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">supervise.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">harness.closed.then(async (end) =&gt; {
+	if (end.reason === "failed") {
+		console.error("session failed:", end.error);
+		// Recreate the Harness over the same storage, or exit and let the supervisor restart.
+	}
+});
+
+// close() itself can fail; closed still settles failed.
+try {
+	await harness.close(ctx);
+} catch (error) {
+	console.error("close failed:", error);
+}</code></pre>
+	</div>
+
+	<h2 id="reports">Reports and the fault taxonomy</h2>
+	<p>Wire <code>onReport</code> from day one. The callback is contained: a throw is dropped, not allowed to replace the error being reported. Use <code>info.type</code> to route:</p>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Type</th><th>Operational response</th></tr></thead>
+			<tbody>
+				<tr><td><code>session_failed</code></td><td>Page/alert. Reopen. Do not retry the failed call blindly.</td></tr>
+				<tr><td><code>task_faulted</code></td><td>Inspect the task’s outcome and error. A throwing phase is a bug or a bad input, not a transient.</td></tr>
+				<tr><td><code>task_parked</code></td><td>Surface in the UI; fix the cause; <code>retryTask()</code>.</td></tr>
+				<tr><td><code>migration_failed</code></td><td>Fix the migration; a new definition object triggers a retry.</td></tr>
+				<tr><td><code>task_outdated</code></td><td>Install the right extension version; the task kept its old code.</td></tr>
+				<tr><td><code>extension_error</code></td><td>Bug in a hook/section/tool. The extension name is in the report.</td></tr>
+				<tr><td><code>host_error</code></td><td>Your <code>env</code>, <code>models</code>, <code>settings</code>, <code>now</code>, <code>setTimer</code>, or <code>onWake</code> threw.</td></tr>
+				<tr><td><code>listener_error</code></td><td>Your commit/watch listener threw; the commit stands. Fix the listener.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p><code>task_faulted</code> reports carry a fixed reason (<code>"threw"</code> or <code>"restart_limit"</code>) and the task identity. The telemetry report event contains only fixed fields, no error payload. If you need the error text, read the task outcome or log it in the reporter.</p>
+
+	<h2 id="parked">Parked tasks and poison work</h2>
+	<p>The crash-loop guard parks a task after <code>restartLimit</code> consecutive cut-offs without a new checkpoint (default 5). A parked task is blocked, not active in <code>wake()</code>, and reported once. It will not run again until <code>retryTask()</code>.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">parked.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const { tasks } = await harness.inspect(ctx);
+
+for (const task of tasks) {
+	if (task.state.kind === "blocked" &amp;&amp; task.state.reason === "restart_limit") {
+		// Show it. Do not auto-retry: it will likely crash again.
+		queueForOperator(task.record);
+	}
+}
+
+// After the cause is fixed:
+await harness.retryTask(taskId, ctx);</code></pre>
+	</div>
+
+	<p>The four blocked reasons are <code>missing_task</code>, <code>task_too_old</code>, <code>migration_failed</code>, and <code>restart_limit</code>. They are derived, not stored. Installing the missing definition can unblock the first two; a failed migration is retried only after a different definition object resolves.</p>
+
+	<h2 id="retention">Retention and memory</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Knob</th><th>Default</th><th>What it controls</th></tr></thead>
+			<tbody>
+				<tr><td><code>settings.contextRetentionMs</code></td><td>10 min</td><td>How long an idle conversation keeps its last context in memory. <code>0</code> drops it once idle.</td></tr>
+				<tr><td><code>settings.documentRetentionMs</code></td><td>10 min</td><td>How long a loaded document that nothing observes stays cached after last use. Observed documents are kept.</td></tr>
+				<tr><td><code>settings.progress.partialIntervalMs</code></td><td>100 ms</td><td>How often streamed partials are committed.</td></tr>
+				<tr><td><code>settings.progress.outputIntervalMs</code></td><td>100 ms</td><td>How often running tool output is committed.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>On Workers, background retention timers are declined so a DO can hibernate; memory is freed at later commits. On Node, the cache is bounded by use, not by the number of conversations ever touched. Tune these for your host; do not set retention to infinity and assume memory is free.</p>
+
+	<h2 id="backups">Backups and storage operations</h2>
+	<ul>
+		<li><strong>SQLite:</strong> back up the database file (and WAL) with a SQLite-aware snapshot/backup, not a naive copy while writes are in flight. Checkpoint the WAL on close if your tooling expects a single file.</li>
+		<li><strong>JSONL:</strong> each commit is a marker in the log; <code>fsync: true</code> flushes before the marker. The directory is append-only; a corrupted tail is recoverable per the storage’s scan rules, but do not hand-edit it.</li>
+		<li><strong>Durable Object:</strong> the platform owns the SQLite backup. Use point-in-time recovery if available; test it.</li>
+		<li><strong>What you can delete:</strong> old terminal task records and old transcripts are reclaimable by your own retention job, but they are the audit trail. Deleting a live task, a document base, or a submission breaks recovery.</li>
+	</ul>
+
+	<div class="callout callout--danger">
+		<p class="callout-title">Do not “clean up” live state</p>
+		<p>A task record is the only proof of what happened. A submission is the only deduplication key for a retry. A document base is the state a fork or time-travel read depends on. Only delete terminal records under an explicit retention policy that accounts for audits and idempotency windows.</p>
+	</div>
+
+	<h2 id="testing">Testing recovery</h2>
+	<p>The faux provider and fake clock make failure tests cheap. Test the crash, not just the success path.</p>
+
+	<div class="code-tabs">
+		<div class="tabbar" role="tablist">
+			<button role="tab" aria-selected="true">fake clock</button>
+			<button role="tab" aria-selected="false">crash test</button>
+			<button role="tab" aria-selected="false">conformance</button>
+		</div>
+		<div class="tabpanel active">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">clock.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">let now = 0;
+const timers: Array&lt;() =&gt; void&gt; = [];
+
+const harness = await Harness.open(storage, {
+	models,
+	registry,
+	now: () =&gt; now,
+	setTimer: (callback) =&gt; {
+		timers.push(callback);
+		return () =&gt; {};
+	},
+}, ctx);
+
+now += 60_000;
+timers.splice(0).forEach((callback) =&gt; callback());</code></pre>
+			</div>
+		</div>
+		<div class="tabpanel">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">crash.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">// Fail the effect after it happened, close without a graceful save,
+// then reopen and assert the key/memo prevented a duplicate.
+let explode = true;
+const bank = {
+	charge: async (key: string) =&gt; {
+		const receipt = ledger.chargeOnce(key);
+		if (explode) throw new Error("process died");
+		return receipt;
+	},
+};
+
+await assert.rejects(() =&gt; runToTerminal(harness));
+await harness.close(ctx); // or simulate a crash with a new storage
+explode = false;
+
+const reopened = await openSameStorage();
+const task = await reopened.waitForTask(id, ctx);
+assert.equal(ledger.charges, 1);
+assert.equal(task.state.outcome.status, "completed");</code></pre>
+			</div>
+		</div>
+		<div class="tabpanel">
+			<div class="code-card">
+				<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">conformance.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { registerStorageConformance } from "@earendil-works/pi-durable/testing";
+
+registerStorageConformance({ describe, expect, it }, "My Storage", async (use) =&gt; {
+	const storage = await openMyStorage();
+	try {
+		await use(storage);
+	} finally {
+		await closeMyStorage(storage);
+	}
+});</code></pre>
+			</div>
+		</div>
+	</div>
+
+	<p>For Cloudflare, run the workerd suite: it covers sleeps through eviction, a mid-stream cut-off recovered by a heartbeat + request ID, and the idle eviction that proves background timers do not pin the object. For a custom environment, use <code>registerEnvConformance()</code>.</p>
+
+	<h2 id="security">Security boundaries</h2>
+	<ul>
+		<li><strong>Tools are capabilities.</strong> The model can call what you enable. Use <code>callers</code>, <code>modelTools</code>, hooks, and per-conversation <code>tools</code> to narrow the set. Do not expose a shell to a conversation that does not need one.</li>
+		<li><strong>The environment is the sandbox.</strong> A per-conversation container/directory is stronger than a shared host. Set <code>id</code> correctly so file edits serialize within a sandbox, not across tenants.</li>
+		<li><strong>Code mode is not a security boundary by itself.</strong> It bounds execution, but a script can call any callable tool. Run untrusted code in a separate Worker/container with its own credentials.</li>
+		<li><strong>Secrets:</strong> do not put them in transcripts, documents, prompts, or tool outputs. Provider headers are removed from the code-mode catalog, but tool arguments and results are stored; redact with <code>afterTool</code> if needed.</li>
+		<li><strong>Prompt injection:</strong> a tool result is untrusted input. A hook can redact or block dangerous calls; a subagent can isolate a risky context. Durability does not make content trustworthy.</li>
+	</ul>
+
+	<h2 id="runbook">Runbook</h2>
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Symptom</th><th>First check</th><th>Action</th></tr></thead>
+			<tbody>
+				<tr><td>Everything rejects with <code>SessionFailed</code></td><td><code>harness.closed</code> and <code>onReport</code> <code>session_failed</code></td><td>Reopen the storage; reuse request IDs; do not retry in place.</td></tr>
+				<tr><td>A task never finishes</td><td><code>inspect()</code> / task graph: waiting, sleeping, blocked, parked?</td><td>Unblock, wait for dependencies, advance the clock/alarm, or retry a parked task.</td></tr>
+				<tr><td>Duplicate charge/email</td><td>Was the effect idempotent? Was the key stored before the call?</td><td>Add a key + receiver dedupe; reconcile the duplicate.</td></tr>
+				<tr><td>Conversation stuck busy</td><td><code>pi.live.run</code>, inbox, running tasks</td><td>Abort, or wait for the child; check background work and stuck tool calls.</td></tr>
+				<tr><td>DO never wakes</td><td><code>wake()</code>, alarm, constructor order</td><td>Arm before work; re-arm in <code>alarm()</code>; fix the fallback alarm.</td></tr>
+				<tr><td>Context overflow loops</td><td>Compaction thresholds, <code>modelOverrides</code>, <code>keepRecentTokens</code></td><td>Lower keepRecent or reserve; enable background compaction; check the summarizer model.</td></tr>
+				<tr><td>Memory grows</td><td>Document/context retention, JSONL history, code-mode store</td><td>Lower retention, use SQLite, bound documents, audit code-mode store.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<h2 id="next">Next: the capstone</h2>
+	<p>You have the runtime, the failure model, and the deployment shape. Chapter 15 puts them together in a durable operations copilot, with failure drills you can run yourself.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>1. A <code>StorageRequestError</code> is thrown by <code>commit()</code>. What happens?</legend>
+			<label><input type="radio" name="q1" value="a"> Only that commit fails; the Harness stays healthy.</label>
+			<label><input type="radio" name="q1" value="b"> It is ignored.</label>
+			<label><input type="radio" name="q1" value="c"> It is fatal like any other storage error; the Harness closes.</label>
+			<p class="quiz-explain">The read-only exemption does not apply to commits or ID minting. Any storage error there ends the Harness.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>2. A task is parked with reason <code>restart_limit</code>. What is the safe response?</legend>
+			<label><input type="radio" name="q2" value="a"> Inspect/fix the deterministic crash, then call <code>retryTask()</code>.</label>
+			<label><input type="radio" name="q2" value="b"> Restart the process repeatedly until it passes.</label>
+			<label><input type="radio" name="q2" value="c"> Delete its task record.</label>
+			<p class="quiz-explain">Parking exists because retrying a poison task crashes forever. Retry only after the cause is addressed.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>3. What does <code>documentRetentionMs: 0</code> do?</legend>
+			<label><input type="radio" name="q3" value="a"> Deletes documents from storage after each commit.</label>
+			<label><input type="radio" name="q3" value="b"> Drops unobserved documents from the in-memory cache right after use; they reload from storage on the next access.</label>
+			<label><input type="radio" name="q3" value="c"> Disables document observation.</label>
+			<p class="quiz-explain">It is a memory retention knob, not a storage deletion policy. Observed documents are always kept.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>4. Which test actually exercises hibernation recovery?</legend>
+			<label><input type="radio" name="q4" value="a"> Calling <code>close()</code> and reopening on Node.</label>
+			<label><input type="radio" name="q4" value="b"> Unit-testing the task handler in isolation.</label>
+			<label><input type="radio" name="q4" value="c"> Evicting the Durable Object, running the alarm, and asserting the due sleep resumes once.</label>
+			<p class="quiz-explain">A clean close is not a crash. The workerd tests deliberately evict the object and fire the alarm.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>

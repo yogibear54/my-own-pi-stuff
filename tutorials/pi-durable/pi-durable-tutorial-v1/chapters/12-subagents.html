@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subagents &amp; Child Tasks · Pi Durable</title>
+<meta name="description" content="Compose Pi Durable work with owned conversations, foreground and background subagents, and fail-fast child tasks.">
+<meta name="theme-color" content="#060a11">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/vendor/highlight.css">
+<link rel="stylesheet" href="../assets/css/site.css">
+<script>try{const t=localStorage.getItem("pi-durable-theme-v1");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+<script src="../assets/js/vendor/highlight.min.js" defer></script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/demos.js" defer></script>
+</head>
+<body data-chapter="subagents" data-root="../">
+<a class="skip-link" href="#main">Skip to content</a>
+<header id="topbar"></header>
+<div class="shell">
+<aside id="sidebar" aria-label="Tutorial chapters"></aside>
+<main id="main" class="content-wrap">
+<article class="content">
+	<p class="eyebrow">Chapter 12 · Advanced</p>
+	<h1>Subagents &amp; child tasks</h1>
+	<p class="lede">A subagent is just another conversation with an owner. A child task is just another state machine with an owner. Once you understand that, delegation, background teams, fan-out, aborts, and idle waits are one design.</p>
+	<div class="article-meta">
+		<span>⏱ 19 min read</span>
+		<span>Level: advanced</span>
+		<span>Patterns and code</span>
+	</div>
+
+	<section class="objectives">
+		<h2>You will learn</h2>
+		<ul>
+			<li>How a task owns a child conversation</li>
+			<li>A replay-safe foreground subagent tool</li>
+			<li>The background anchor + reporter pattern</li>
+			<li>Child-task fan-out with <code>failFast</code></li>
+			<li>Abort, idle, and restart semantics for owned work</li>
+		</ul>
+	</section>
+
+	<h2 id="ownership">Two kinds of composition</h2>
+	<div class="card-grid two">
+		<article class="card">
+			<span class="card-kicker">Owned conversation</span>
+			<h3>A subagent</h3>
+			<p>A conversation created with <code>ownership: { kind: "task", taskId }</code>. The tool drives it through <code>api.conversation()</code>. It starts as a copy of the owner conversation’s agent: model, extensions, tools, <code>cwd</code>.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Owned task</span>
+			<h3>A child state machine</h3>
+			<p>A task created with <code>ownership: { kind: "task", taskId }</code>. The parent creates it in a commit, then waits. The child has its own checkpoint, abort handler, and receipt.</p>
+		</article>
+	</div>
+
+	<p>Both are edges in the same ownership tree. Abort flows down; idle waits flow up; a parent that finishes while owned work is still live becomes <code>completing</code> instead of terminal.</p>
+
+	<h2 id="foreground">A foreground subagent</h2>
+	<p>This is the simplest useful pattern: a tool delegates a self-contained task to a cheaper model and returns the child’s answer. It is <code>replay: "safe"</code>, so a rerun after a crash finds the same child and submission instead of creating duplicates.</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">subagent.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">import { Type } from "@earendil-works/pi-ai";
+import {
+	configure,
+	defineExtension,
+	defineTool,
+	type Extension,
+} from "@earendil-works/pi-durable";
+
+const Subagent: Extension = defineExtension({
+	name: "subagent",
+	tools: [
+		defineTool({
+			name: "subagent",
+			description: "Delegate a self-contained task to a subagent and get its answer back.",
+			parameters: Type.Object({ task: Type.String() }),
+			replay: "safe",
+			execute: async (args, api, ctx) =&gt; {
+				const child = await api.commit(async (tx) =&gt; {
+					// The ownership index remembers the child, so a rerun reuses it.
+					const existing = (
+						await tx.scanConversations({ ownerTaskId: api.taskId }, 1)
+					).items[0];
+					if (existing !== undefined) return existing.id;
+
+					const created = await tx.createConversation({
+						ownership: { kind: "task", taskId: api.taskId },
+					});
+					// A cheaper model, and no subagents of its own.
+					await configure(tx, created.id, {
+						model: haiku,
+						extensions: { remove: [Subagent] },
+					});
+					return created.id;
+				}, ctx);
+
+				// Lets a UI attach to the child conversation.
+				await api.details({ conversationId: child }, ctx);
+
+				const request = {
+					type: "input",
+					content: args.task,
+					requestId: `subagent:${api.taskId}`,
+				} as const;
+
+				const handle = await api.conversation(child, ctx);
+				const settled = await (await handle!.submit(request, ctx)).wait(ctx);
+				return { output: [{ type: "text", text: settled.status }] };
+			},
+		}),
+	],
+});</code></pre>
+	</div>
+
+	<p>What makes it durable:</p>
+	<ul>
+		<li>The child is created in <code>api.commit()</code>, so the creation and the tool’s intent are atomic.</li>
+		<li>The scan by <code>ownerTaskId</code> finds an existing child on a replay; you do not create a second one.</li>
+		<li>The request ID <code>subagent:&lt;taskId&gt;</code> makes the child submission idempotent.</li>
+		<li>The tool is <code>replay: "safe"</code>, so a crash during <code>execute()</code> can rerun and reattach.</li>
+		<li>The child is owned by the call, so aborting the call aborts the child.</li>
+	</ul>
+
+	<div class="callout callout--warn">
+		<p class="callout-title">The child agent is a copy, not a clone of effects</p>
+		<p>A task-owned conversation starts as a copy of its owner’s agent. It does not share the parent’s transcript, sandbox, or provider session. Configure its model, tools, extensions, and <code>cwd</code> explicitly if it should differ.</p>
+	</div>
+
+	<h2 id="background">Persistent background subagents</h2>
+	<p>A foreground subagent dies with its call. A background team needs a different shape: each child is owned by a <strong>background anchor task</strong>, so the parent’s Esc, idle waits, and ordinary aborts never reach it.</p>
+
+	<figure class="diagram">
+		<span class="diagram-label">Background boundary</span>
+		<div class="flow">
+			<div class="flow-col">
+				<div class="node node--accent"><strong>parent generation</strong><span>ordinary run</span></div>
+				<div class="node"><strong>subagent tool</strong><span>spawn / message / wait / stop</span></div>
+			</div>
+			<div class="flow-arrow">→</div>
+			<div class="flow-col">
+				<div class="node node--dashed"><strong>background anchor</strong><span>background: true, conversation-owned</span></div>
+				<div class="node node--violet"><strong>child conversation</strong><span>owned by the anchor task</span></div>
+				<div class="node"><strong>reporter task</strong><span>waits for answer, posts a follow-up</span></div>
+			</div>
+		</div>
+		<figcaption>The parent is idle once its ordinary work is done; the background team keeps running. A reporter task delivers answers back to the parent as follow-up inputs after the parent’s run has answered.</figcaption>
+	</figure>
+
+	<p>The background pattern has three moving parts:</p>
+	<ol>
+		<li><strong>Spawn:</strong> one tool call creates a background anchor task and a child conversation owned by it. The child’s agent is configured for its role.</li>
+		<li><strong>Message:</strong> a steer or follow-up is submitted to the child with a request ID. A background reporter task waits for the answer.</li>
+		<li><strong>Report:</strong> when the answer arrives, the reporter submits a follow-up input to the parent. The request ID makes a restart safe: the message and the report are not sent twice.</li>
+	</ol>
+
+	<p>Stopping a child is an abort of its anchor, which cascades to the child conversation and its tasks. Listing children is a scan of conversations owned by the anchor tasks; the UI can attach to each child by ID. See <code>23-subagent-background.ts</code> in the package for the full product code.</p>
+
+	<h2 id="children">Child tasks and fan-out</h2>
+	<p>When the work is not a conversation but a set of durable operations, use child tasks. The parent creates them in one commit and waits:</p>
+
+	<div class="code-card">
+		<div class="code-head"><span class="code-dots"><i></i><i></i><i></i></span><span class="code-file">checkout.ts</span><span class="code-lang">ts</span></div>
+<pre><code class="language-ts">const Checkout = defineTask&lt;{ cards: string[] }, State, string&gt;({
+	name: "app.checkout",
+	version: 1,
+	initial: () =&gt; ({ phase: "pay" }),
+	phases: {
+		pay: async (task, runtime, ctx) =&gt; {
+			await runtime.commit(async (tx) =&gt; {
+				const payments = [];
+				for (const card of task.input.cards) {
+					payments.push(
+						await tx.createTask(Payment, { card }, {
+							ownership: { kind: "task", taskId: task.id },
+						}),
+					);
+				}
+				return {
+					status: "waiting",
+					checkpoint: { phase: "decide", payments },
+					on: payments,
+					policy: "failFast",
+				};
+			}, ctx);
+		},
+
+		decide: async (task, runtime, ctx) =&gt; {
+			const outcomes = await runtime.outcomes(task.state.checkpoint.payments, ctx);
+			const paid = outcomes.every((outcome) =&gt; outcome.status === "completed");
+			await runtime.commit(
+				() =&gt; paid
+					? { status: "terminal", outcome: { status: "completed", result: "order placed" } }
+					: { status: "terminal", outcome: { status: "failed", error: { message: "payment failed" } } },
+				ctx,
+			);
+		},
+	},
+	abort: async (_task, runtime, ctx) =&gt; {
+		// Runs after the payments are done, so refunds happen first.
+		await runtime.commit(
+			() =&gt; ({ status: "terminal", outcome: { status: "aborted" } }),
+			ctx,
+		);
+	},
+});</code></pre>
+	</div>
+
+	<div class="table-wrap">
+		<table>
+			<thead><tr><th>Policy</th><th>When the parent resumes</th><th>On failure</th></tr></thead>
+			<tbody>
+				<tr><td><code>allSettled</code></td><td>After every task in <code>on</code> is terminal.</td><td>The parent inspects every outcome and decides.</td></tr>
+				<tr><td><code>failFast</code></td><td>After every task settles, with the first failure aborting the rest.</td><td>The parent decides; it is not automatically aborted.</td></tr>
+			</tbody>
+		</table>
+	</div>
+
+	<p>Abort runs bottom-up. Aborting the checkout aborts the payments first; the checkout’s abort handler starts only after they are done, so each layer can undo its own effects. A task that finishes while owned work is live becomes <code>completing</code> and only becomes terminal once the subtree drains.</p>
+
+	<h2 id="restart">Restart and abandonment</h2>
+	<p>Most child work is resumed normally: the parent waits, the child reruns its phase or sleeps, and the tree continues. Two tools change that:</p>
+	<ul>
+		<li><code>abandonOnRestart: true</code> on a task its creator awaits only in memory. When a later Harness starts scheduling and finds it live, it is abort-marked with reason <code>"restart"</code>, together with its owned work, before any of it runs again.</li>
+		<li>Nested calls and <code>api.createTask()</code> children of a tool that is not replay-safe get <code>abandonOnRestart</code> automatically. If the caller cannot safely rerun, its in-memory delegation is pointless after a restart.</li>
+	</ul>
+
+	<p>A task abandoned this way waits for a missing definition instead of becoming <code>orphaned</code>, so its abort handler can still clean up. Its caller and the conversation wait with it; <code>inspect()</code> shows it as blocked. Aborting it then orphans it, as any abort does.</p>
+
+	<h2 id="patterns">Patterns</h2>
+	<div class="card-grid two">
+		<article class="card">
+			<span class="card-kicker">Research</span>
+			<h3>Foreground, one answer</h3>
+			<p>The parent needs a bounded answer it can cite. Use a foreground subagent with a cheap model and no subagents of its own. Return a short text result and the child conversation ID in <code>details</code>.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Operations</span>
+			<h3>Background team</h3>
+			<p>The parent needs to keep chatting while workers run. Use background anchors and reporter tasks. Surface each child through <code>details</code> and a conversation list.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Payments</span>
+			<h3>Fan-out, fail fast</h3>
+			<p>Independent charges with a shared order. Use child tasks, <code>failFast</code>, and an abort handler that refunds each child before the parent settles.</p>
+		</article>
+		<article class="card">
+			<span class="card-kicker">Long jobs</span>
+			<h3>Background + sleep</h3>
+			<p>A child can sleep between checks without holding an invocation. The reporter waits for the terminal receipt; the parent does not poll.</p>
+		</article>
+	</div>
+
+	<h2 id="footguns">Footguns</h2>
+	<ul>
+		<li><strong>Do not create a child with a plain <code>tx.createConversation()</code> and forget the owner.</strong> It becomes ownerless: aborts and idle waits will not reach it.</li>
+		<li><strong>Do not rely on a scan without a stable owner.</strong> Use the call’s task ID, not a mutable conversation field.</li>
+		<li><strong>Do not treat background as free.</strong> It survives ordinary aborts; you need an explicit stop path and a way to observe it.</li>
+		<li><strong>Do not hold a child handle across invocations.</strong> Task-owned conversation handles reject after the invocation ends; reacquire through <code>api.conversation()</code> or the Harness.</li>
+		<li><strong>Do not let a parent return a giant child transcript in its result.</strong> Return an ID or a summary; the child conversation is the record.</li>
+	</ul>
+
+	<h2 id="next">Next: hosting</h2>
+	<p>Everything so far runs in one process. Chapter 13 moves the same runtime onto Node SQLite or a Cloudflare Durable Object that hibernates between sleeps and wakes on an alarm.</p>
+
+	<section class="quiz" data-quiz>
+		<div class="quiz-head"><h2>Check yourself</h2><span class="quiz-score">4 questions</span></div>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>1. What does a foreground subagent tool need to be safe on replay?</legend>
+			<label><input type="radio" name="q1" value="a"> A new child conversation on every attempt.</label>
+			<label><input type="radio" name="q1" value="b"> A stable owner key, a scan for an existing child, a stable request ID, and <code>replay: "safe"</code>.</label>
+			<label><input type="radio" name="q1" value="c"> A background anchor and a reporter task.</label>
+			<p class="quiz-explain">The replay must find the same child and submission instead of creating duplicates.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="c">
+			<legend>2. Why is a background subagent owned by an anchor task?</legend>
+			<label><input type="radio" name="q2" value="a"> To make it run faster.</label>
+			<label><input type="radio" name="q2" value="b"> To avoid persisting its conversation.</label>
+			<label><input type="radio" name="q2" value="c"> So it is outside the parent’s ordinary abort and idle scope, and can be stopped explicitly.</label>
+			<p class="quiz-explain">Background is a boundary. The anchor gives the team a single stop handle and a clear owner.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="a">
+			<legend>3. A parent with four child payments uses <code>failFast</code>. One payment fails. What happens?</legend>
+			<label><input type="radio" name="q3" value="a"> The other payments are aborted; the parent resumes and decides its own outcome.</label>
+			<label><input type="radio" name="q3" value="b"> The parent is automatically aborted.</label>
+			<label><input type="radio" name="q3" value="c"> The failed payment is retried forever.</label>
+			<p class="quiz-explain"><code>failFast</code> aborts the remaining children. The parent is not automatically aborted; it inspects outcomes and commits a decision.</p>
+		</fieldset>
+		<fieldset class="quiz-q" data-answer="b">
+			<legend>4. A task has <code>abandonOnRestart: true</code>. What happens when a new Harness starts scheduling?</legend>
+			<label><input type="radio" name="q4" value="a"> It resumes normally.</label>
+			<label><input type="radio" name="q4" value="b"> It is abort-marked with reason <code>"restart"</code>, with its owned work, before any of it runs again.</label>
+			<label><input type="radio" name="q4" value="c"> It becomes terminal <code>completed</code>.</label>
+			<p class="quiz-explain">The task was awaited only in memory by a process that is gone. Abandonment cleans it up before rerunning.</p>
+		</fieldset>
+		<div class="quiz-actions">
+			<button type="button" class="demo-btn demo-btn--primary quiz-check">Check answers</button>
+			<button type="button" class="demo-btn demo-btn--ghost quiz-reset">Reset</button>
+			<span class="quiz-result" aria-live="polite"></span>
+		</div>
+	</section>
+</article>
+</main>
+<aside id="pagetoc" class="pagetoc" aria-label="On this page"></aside>
+</div>
+<footer id="site-footer"></footer>
+</body>
+</html>
