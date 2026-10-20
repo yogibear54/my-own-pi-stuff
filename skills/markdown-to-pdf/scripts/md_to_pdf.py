@@ -165,6 +165,8 @@ h4 { font-size: 11.5pt; font-weight: 600; margin: 6mm 0 2mm 0; color: #334155; }
 
 p { margin: 0 0 3.5mm 0; }
 strong { color: #0b1220; font-weight: 700; }
+thead strong, th strong { color: inherit; }
+blockquote strong { color: inherit; }
 em { color: #334155; }
 
 a {
