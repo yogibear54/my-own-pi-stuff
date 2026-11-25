@@ -8,6 +8,9 @@ import { connect } from "./cdp.js";
 const DEBUG = process.env.DEBUG === "1";
 const log = DEBUG ? (...args) => console.error("[debug]", ...args) : () => {};
 
+// --mobile: 390x844 viewport (iPhone-sized), deviceScaleFactor 2
+const MOBILE = process.argv.includes("--mobile");
+
 // Global timeout
 const globalTimeout = setTimeout(() => {
   console.error("✗ Global timeout exceeded (15s)");
@@ -30,11 +33,19 @@ try {
   log("attaching to page...");
   const sessionId = await cdp.attachToPage(page.targetId);
 
+  if (MOBILE) {
+    log("setting mobile viewport...");
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+    }, sessionId);
+    await new Promise(r => setTimeout(r, 2500)); // let responsive layout settle
+  }
+
   log("taking screenshot...");
   const data = await cdp.screenshot(sessionId);
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const filename = `screenshot-${timestamp}.png`;
+  const filename = `${MOBILE ? "screenshot-mobile" : "screenshot"}-${timestamp}.png`;
   const filepath = join(tmpdir(), filename);
 
   writeFileSync(filepath, data);
