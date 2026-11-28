@@ -50,9 +50,11 @@ When more than one tab is open, target the tab whose URL contains a substring. I
 
 ```bash
 ./scripts/screenshot.js
+./scripts/screenshot.js --mobile
 ```
 
-Screenshot current viewport, returns temp file path
+Screenshot current viewport, returns temp file path. `--mobile` emulates a
+390x844 (iPhone-sized) viewport with deviceScaleFactor 2.
 
 ## Pick Elements
 
