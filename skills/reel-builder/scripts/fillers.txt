@@ -1,0 +1,40 @@
+# Filler lexicon for fillers.py — edit freely, one entry per line.
+#
+#   core:  hesitation sounds; safe to cut wherever they appear.
+#   soft:  judgment calls ("like", "you know" can carry meaning) —
+#          fillers.py tags them soft=true and a HUMAN decides each one.
+#
+# Elongations match automatically (um -> umm -> ummm -> ummmm ...), so
+# spell each sound in its shortest form. Multi-word phrases allowed.
+
+core: um
+core: uh
+core: er
+core: erm
+core: ah
+core: eh
+core: hmm
+core: hm
+core: mmm
+core: mhm
+core: uhhuh
+core: uh-huh
+core: uh-uh
+core: mm-hmm
+
+soft: like
+soft: you know
+soft: y'know
+soft: i mean
+soft: kind of
+soft: sort of
+soft: basically
+soft: actually
+soft: literally
+soft: honestly
+soft: right
+soft: okay
+soft: ok
+soft: so
+soft: well
+soft: yeah

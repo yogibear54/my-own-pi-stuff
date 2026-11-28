@@ -1,0 +1,52 @@
+{
+  "_note": "Platform UI chrome from 2026 research (vidova.ai, postplanify.com, captain-hook.ai) — UI moves; RE-VERIFY before relying (the skill's platform-facts doctrine). Safe zones are pixels on a 1080x1920 canvas.",
+  "platforms": {
+    "reels": {
+      "label": "Instagram Reels",
+      "safe_top": 250,
+      "safe_bottom": 420,
+      "safe_right": 120,
+      "caption_band": [1450, 1660],
+      "grid_crop": { "w": 1080, "h": 1440, "anchor_y": 240 },
+      "max_seconds": 90,
+      "hashtag_cap": 5
+    },
+    "tiktok": {
+      "label": "TikTok",
+      "safe_top": 220,
+      "safe_bottom": 500,
+      "safe_right": 170,
+      "max_seconds": 600
+    },
+    "shorts": {
+      "label": "YouTube Shorts",
+      "safe_top": 140,
+      "safe_bottom": 350,
+      "safe_right": 120,
+      "max_seconds": 180
+    }
+  },
+  "export_variants": [
+    {
+      "name": "square1080",
+      "w": 1080,
+      "h": 1080,
+      "anchor_y": 420,
+      "note": "1:1 centre crop — loses the footer by design (SKILL QA doctrine)"
+    },
+    {
+      "name": "portrait45",
+      "w": 1080,
+      "h": 1350,
+      "anchor_y": 285,
+      "note": "4:5 feed crop, centred"
+    },
+    {
+      "name": "grid34",
+      "w": 1080,
+      "h": 1440,
+      "anchor_y": 240,
+      "note": "3:4 profile-grid tile of the cover"
+    }
+  ]
+}
