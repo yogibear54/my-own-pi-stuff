@@ -37,7 +37,14 @@ Navigate current tab or open new tab.
 ./scripts/eval.js 'JSON.stringify(Array.from(document.querySelectorAll("a")).map(a => ({ text: a.textContent.trim(), href: a.href })).filter(link => !link.href.startsWith("https://")))'
 ```
 
-Execute JavaScript in active tab (async context).  Be careful with string escaping, best to use single quotes.
+Execute JavaScript in the last open tab (async context). Be careful with string escaping, best to use single quotes.
+
+When more than one tab is open, target the tab whose URL contains a substring. If nothing matches, the script lists the open tabs.
+
+```bash
+./scripts/eval-tab.js example.com 'document.title'
+./scripts/eval-tab.js '/checkout' 'document.querySelector("h1").textContent'
+```
 
 ## Screenshot
 
@@ -54,6 +61,14 @@ Screenshot current viewport, returns temp file path
 ```
 
 Interactive element picker. Click to select, Ctrl+Click for multi-select, Enter to finish.
+
+## Click at a Point
+
+```bash
+./scripts/click-at.js example.com 120 340
+```
+
+Left-click viewport coordinates in the tab whose URL contains the substring. Use after `eval-tab.js` has measured the element's position.
 
 ## Dismiss Cookie Dialogs
 
