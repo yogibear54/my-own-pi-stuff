@@ -27,9 +27,11 @@ import {
 	lstatSync,
 	mkdirSync,
 	readdirSync,
+	statSync,
 	symlinkSync,
 	unlinkSync,
 } from "node:fs";
+import type { Dirent } from "node:fs";
 import { join, resolve } from "node:path";
 
 const HOME = process.env.HOME || "/root";
@@ -56,10 +58,34 @@ interface Category {
 	extension?: string; // when type === "file", only include files with this suffix
 }
 
+/**
+ * Classify a directory entry as "file" or "dir", following symlinks to their
+ * final target. Dirents report symlinks as isSymbolicLink() (isDirectory() is
+ * false even for symlinked directories), so raw isDirectory()/isFile() checks
+ * silently skip symlinked items. Returns null for other types or broken links.
+ */
+function entryKind(d: Dirent, parentDir: string): "file" | "dir" | null {
+	if (d.isDirectory()) return "dir";
+	if (d.isFile()) return "file";
+	if (d.isSymbolicLink()) {
+		try {
+			const stat = statSync(join(parentDir, d.name));
+			return stat.isDirectory() ? "dir" : stat.isFile() ? "file" : null;
+		} catch {
+			return null; // broken symlink
+		}
+	}
+	return null;
+}
+
 function discoverThirdPartySkillCategories(): Category[] {
 	if (!existsSync(AGENTS_3RDPARTY)) return [];
 	const providers = readdirSync(AGENTS_3RDPARTY, { withFileTypes: true })
-		.filter((d) => d.isDirectory() && !d.name.startsWith("."))
+		.filter(
+			(d) =>
+				!d.name.startsWith(".") &&
+				entryKind(d, AGENTS_3RDPARTY) === "dir",
+		)
 		.map((d) => d.name)
 		.sort();
 
@@ -121,7 +147,11 @@ function getItems(category: Category): string[] {
 
 	if (category.type === "dir") {
 		return entries
-			.filter((d) => d.isDirectory() && !d.name.startsWith("."))
+			.filter(
+				(d) =>
+					!d.name.startsWith(".") &&
+					entryKind(d, category.sourceDir) === "dir",
+			)
 			.map((d) => d.name)
 			.sort();
 	}
@@ -131,7 +161,8 @@ function getItems(category: Category): string[] {
 			.filter(
 				(d) =>
 					!d.name.startsWith(".") &&
-					(d.isDirectory() || d.name.endsWith(".ts")),
+					(entryKind(d, category.sourceDir) === "dir" ||
+						d.name.endsWith(".ts")),
 			)
 			.map((d) => d.name)
 			.sort();
@@ -141,7 +172,7 @@ function getItems(category: Category): string[] {
 	return entries
 		.filter(
 			(d) =>
-				d.isFile() &&
+				entryKind(d, category.sourceDir) === "file" &&
 				!d.name.startsWith(".") &&
 				!ROOT_EXCLUDE.has(d.name) &&
 				(!category.extension ||
