@@ -4,7 +4,7 @@ description: Planning subagent — produces and persists plans for tasks and pro
 tools: [read, grep, find, ls, bash, write, questionnaire, todo]
 extensions: true
 skills: true
-model: minimax/MiniMax-M3
+model: zai/glm-5.3
 thinking: high
 max_turns: 50
 ---
