@@ -1,0 +1,5 @@
+.runtime/
+.search.lock
+.rotation-state.json
+.search-tab.json
+node_modules/

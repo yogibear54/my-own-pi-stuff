@@ -1,12 +1,21 @@
 #!/usr/bin/env node
 
 /**
- * Web Search via DuckDuckGo (primary) or Brave Search (fallback)
+ * Web Search — generalized engine rotation via a shared Chrome tab.
+ *
+ * Roster: duckduckgo, brave, mojeek, startpage, ecosia, qwant
+ * (swisscows & metager were removed: their SPAs never render results in an
+ *  automated browser — empty content shell / no search input regardless
+ *  of wait time or navigation method.)
  *
  * Usage:
- *   search.js "query"           # Search DuckDuckGo
- *   search.js "query" -n 10     # More results
- *   search.js "query" --brave   # Use Brave Search directly
+ *   search.js "query"                    # Rotate across the engine roster
+ *   search.js "query" -n 10              # More results per engine
+ *   search.js "query" --engine mojeek    # Pin one engine
+ *   search.js "query" --engines duckduckgo,mojeek,brave   # Merge + dedupe
+ *   search.js "query" --all             # Same query to EVERY engine, merge + dedupe
+ *   search.js --list-engines             # Show the roster
+ *   search.js "query" --brave            # Shorthand for --engine brave
  *
  * SINGLE-INSTANCE ONLY
  * --------------------
@@ -25,6 +34,7 @@ import {
   closeSync,
   unlinkSync,
   readFileSync,
+  writeFileSync,
   writeSync,
   constants,
 } from "node:fs";
@@ -99,6 +109,11 @@ const args = process.argv.slice(2);
 let query = "";
 let numResults = 5;
 let useBrave = false;
+let rotate = true;
+let pinnedEngine = null;
+let mergeEngines = null;
+let useAllEngines = false;
+let listEngines = false;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "-n" && args[i + 1]) {
@@ -106,34 +121,135 @@ for (let i = 0; i < args.length; i++) {
     i++;
   } else if (args[i] === "--brave") {
     useBrave = true;
+  } else if (args[i] === "--engine" && args[i + 1]) {
+    pinnedEngine = args[i + 1];
+    i++;
+  } else if (args[i] === "--engines" && args[i + 1]) {
+    mergeEngines = args[i + 1].split(",").map((s) => s.trim()).filter(Boolean);
+    i++;
+  } else if (args[i] === "--all") {
+    useAllEngines = true;
+  } else if (args[i] === "--no-rotate") {
+    rotate = false;
+  } else if (args[i] === "--list-engines") {
+    listEngines = true;
   } else if (!args[i].startsWith("-") && !query) {
     query = args[i];
   }
 }
 
-if (!query) {
-  console.log('Usage: search.js "query" [-n <num>] [--brave]');
+// Generalized engine roster — array order defines rotation order.
+const ROSTER = ["duckduckgo", "brave", "mojeek", "startpage", "ecosia", "qwant"];
+
+// Browser-driven NICHE engines: addressable via --engine/--engines but
+// NEVER rotated or included in --all (they are specialists, not general
+// web search). See SKILL.md for when to use each.
+// (boardreader was removed: its SPA never renders results in an automated
+//  browser — empty content shell regardless of wait time.)
+const NICHES = ["grepapp", "millionshort", "base"];
+const VALID_ENGINES = [...ROSTER, ...NICHES];
+
+if (listEngines) {
+  console.log("Generalized engines (rotation order):");
+  for (const e of ROSTER) console.log(`  ${e}`);
   console.log("");
-  console.log("WARNING: this skill is SINGLE-INSTANCE. Run queries one at a time.");
-  console.log("For batched sequential queries, use batch-search.js.");
-  console.log("");
-  console.log("Options:");
-  console.log("  -n <num>   Number of results (default: 5)");
-  console.log("  --brave    Use Brave Search instead of DuckDuckGo");
-  console.log("");
-  console.log("Examples:");
-  console.log('  search.js "node.js tutorials"');
-  console.log('  search.js "rust documentation" -n 10');
-  console.log('  search.js "api reference" --brave');
+  console.log("Niche engines (--engine / --engines only, never rotated):");
+  for (const e of NICHES) console.log(`  ${e}`);
+  process.exit(0);
+}
+
+if (useBrave) pinnedEngine = "brave"; // legacy flag → pinned engine
+
+if (useAllEngines && (mergeEngines || pinnedEngine)) {
+  console.error("✗ --all cannot be combined with --engine or --engines.");
+  process.exit(1);
+}
+if (useAllEngines) mergeEngines = [...ROSTER]; // merge across the whole roster
+
+if (pinnedEngine && mergeEngines) {
+  console.error("✗ Use either --engine or --engines, not both.");
   process.exit(1);
 }
 
-const DUCKDUCKGO_URL = "https://duckduckgo.com/";
-const BRAVE_URL = "https://search.brave.com/";
+if (pinnedEngine && !VALID_ENGINES.includes(pinnedEngine)) {
+  console.error(`✗ Unknown engine: ${pinnedEngine}`);
+  console.error(`  Generalized: ${ROSTER.join(", ")}`);
+  console.error(`  Niche:       ${NICHES.join(", ")}`);
+  process.exit(1);
+}
+
+if (mergeEngines) {
+  const bad = mergeEngines.filter((e) => !VALID_ENGINES.includes(e));
+  if (bad.length) {
+    console.error(`✗ Unknown engine(s): ${bad.join(", ")}`);
+    console.error(`  Generalized: ${ROSTER.join(", ")}`);
+    console.error(`  Niche:       ${NICHES.join(", ")}`);
+    process.exit(1);
+  }
+}
+
+if (!query) {
+  console.log('Usage: search.js "query" [-n <num>] [options]');
+  console.log("");
+  console.log("WARNING: this skill is SINGLE-INSTANCE for browser searches.");
+  console.log("Run queries one at a time. For batched sequential queries, use batch-search.js.");
+  console.log("");
+  console.log("Options:");
+  console.log("  -n <num>            Results per engine (default: 5)");
+  console.log("  (default)           Rotate across the roster; each invocation uses the next engine");
+  console.log("  --engine <name>     Pin a single engine");
+  console.log("  --engines a,b,c     Merge mode: run each listed engine, dedupe by URL");
+  console.log("  --all               Merge mode across the ENTIRE roster (same query to every engine)");
+  console.log("  --no-rotate         Legacy mode: DuckDuckGo with Brave fallback, no rotation");
+  console.log("  --brave             Shorthand for --engine brave");
+  console.log("  --list-engines      Print the engine roster");
+  console.log("");
+  console.log("Engines: " + ROSTER.join(", "));
+  console.log("");
+  console.log("Examples:");
+  console.log('  search.js "node.js tutorials"');
+  console.log('  search.js "rust documentation" --engine mojeek -n 10');
+  console.log('  search.js "api reference" --engines duckduckgo,mojeek,brave');
+  console.log('  search.js "api reference" --all');
+  process.exit(1);
+}
+
+/**
+ * Generic result-extraction fallback shared by the newer engines. Runs
+ * after an engine's primary selectors and scans heading anchors scoped to
+ * the main content area, skipping the engine's own domain.
+ */
+function genericFallbackSnippet(skipDomainSource) {
+  return `
+      // Generic fallback: scan heading anchors in the main content area.
+      if (results.length < NUM) {
+        const scope = document.querySelector('main') || document.body || document.documentElement;
+        if (scope) {
+        const skipRe = new RegExp(${JSON.stringify(skipDomainSource)});
+        const links = scope.querySelectorAll('h2 a[href^="http"], h3 a[href^="http"]');
+        for (const link of links) {
+          if (results.length >= NUM) break;
+          if (skipRe.test(link.href)) continue;
+          if (results.some(r => r.url === link.href)) continue;
+          const title = (link.textContent || '').trim();
+          if (!title || title.length < 4) continue;
+          let snippet = '';
+          const container = link.closest('li, article, div');
+          if (container) {
+            const p = container.querySelector('p, span.snippet, div[class*="description"]');
+            if (p) snippet = p.textContent.trim().slice(0, 300);
+          }
+          results.push({ title, url: link.href, snippet });
+        }
+        }
+      }
+`;
+}
 
 const SEARCH_ENGINES = {
   duckduckgo: {
-    url: DUCKDUCKGO_URL,
+    url: `https://duckduckgo.com/?q=${encodeURIComponent(query)}`,
+    queryParam: "q",
     // The DuckDuckGo result extractor below targets the actual results
     // region (data-testid="results") and grabs each result's h2 anchor plus
     // the snippet within the same article. This is the canonical layout for
@@ -205,7 +321,8 @@ const SEARCH_ENGINES = {
     `,
   },
   brave: {
-    url: BRAVE_URL,
+    url: `https://search.brave.com/search?q=${encodeURIComponent(query)}&source=web`,
+    queryParam: "q",
     resultExtract: `
       () => {
         const results = [];
@@ -249,13 +366,250 @@ const SEARCH_ENGINES = {
       }
     `,
   },
+  mojeek: {
+    url: `https://www.mojeek.com/search?q=${encodeURIComponent(query)}`,
+    queryParam: "q",
+    resultExtract: `
+      () => {
+        const results = [];
+        const NUM = ${numResults};
+        const skipRe = /mojeek\\.com/i;
+
+        const items = document.querySelectorAll('ul.results-standard li, li.result, div.result');
+        for (const item of items) {
+          if (results.length >= NUM) break;
+          const link = item.querySelector('h2 a[href^="http"], a.title[href^="http"], a[href^="http"]');
+          if (!link) continue;
+          if (skipRe.test(link.href)) continue;
+          if (results.some(r => r.url === link.href)) continue;
+          const title = (link.textContent || '').trim();
+          if (!title || title.length < 4) continue;
+          let snippet = '';
+          const s = item.querySelector('p.s, p.snippet, p');
+          if (s) snippet = s.textContent.trim();
+          results.push({ title, url: link.href, snippet });
+        }
+        ${genericFallbackSnippet("mojeek\\.com")}
+        return results;
+      }
+    `,
+  },
+  startpage: {
+    url: `https://www.startpage.com/sp/search?query=${encodeURIComponent(query)}`,
+    queryParam: "query",
+    resultExtract: `
+      () => {
+        const results = [];
+        const NUM = ${numResults};
+
+        // Current layout: ALL links are redirect hrefs (/clev?...), so the
+        // real URL only appears as the display-URL text. Web results are
+        // reliably identified by h2.wgl-title (div.result class lists vary).
+        const titleEls = document.querySelectorAll('h2.wgl-title');
+        for (const h of titleEls) {
+          if (results.length >= NUM) break;
+          const item = h.closest('div.result') || h.parentElement;
+          const urlEl = item ? item.querySelector('a.wgl-display-url span.link-text') : null;
+          if (!urlEl) continue;
+          const title = (h.textContent || '').trim();
+          let url = (urlEl.textContent || '').trim();
+          if (!url) continue;
+          if (!/^https?:\\/\\//i.test(url)) url = 'https://' + url.replace(/^\\/+/, '');
+          try { if (new URL(url).hostname.includes('startpage.com')) continue; } catch { continue; }
+          if (results.some(r => r.url === url)) continue;
+          let snippet = '';
+          const s = item.querySelector('p.description, p[class*="description"]');
+          if (s) snippet = s.textContent.trim();
+          results.push({ title, url, snippet });
+        }
+        ${genericFallbackSnippet("startpage\\\\.com")}
+        return results;
+      }
+    `,
+  },
+  ecosia: {
+    url: `https://www.ecosia.org/search?q=${encodeURIComponent(query)}`,
+    queryParam: "q",
+    resultExtract: `
+      () => {
+        const results = [];
+        const NUM = ${numResults};
+        const skipRe = /ecosia\\.org/i;
+
+        // Current layout: wrapper div[data-test-id="mainline-result-web"]
+        // contains the title in [data-test-id="result-title"] (an h2) and
+        // real hrefs on a[data-test-id="result-link"]. Do NOT fall back to
+        // a[href^="http"] here: the item's first http anchor is a feedback
+        // "Learn more" link (support.ecosia.org), which both poisons the
+        // title and gets skipped by skipRe.
+        const items = document.querySelectorAll('div[data-test-id="mainline-result-web"]');
+        for (const item of items) {
+          if (results.length >= NUM) break;
+          const titleEl = item.querySelector('[data-test-id="result-title"]');
+          const link = item.querySelector('a[data-test-id="result-link"]');
+          if (!titleEl || !link) continue;
+          if (skipRe.test(link.href)) continue;
+          if (results.some(r => r.url === link.href)) continue;
+          const title = (titleEl.textContent || '').trim();
+          if (!title || title.length < 4) continue;
+          let snippet = '';
+          const s = item.querySelector('[data-test-id="result-description"], [data-test-id="web-result-description"], p[class*="description"], p');
+          if (s) snippet = s.textContent.trim();
+          results.push({ title, url: link.href, snippet });
+        }
+        ${genericFallbackSnippet("ecosia\\.org")}
+        return results;
+      }
+    `,
+  },
+  qwant: {
+    url: `https://www.qwant.com/?q=${encodeURIComponent(query)}&t=web`,
+    queryParam: "q",
+    resultExtract: `
+      () => {
+        const results = [];
+        const NUM = ${numResults};
+        const skipRe = /qwant\\.com/i;
+
+        const items = document.querySelectorAll('div[data-testid="webResult"], div.qw-result, div.result');
+        for (const item of items) {
+          if (results.length >= NUM) break;
+          const link = item.querySelector('h2 a[href^="http"], a[href^="http"]');
+          if (!link) continue;
+          if (skipRe.test(link.href)) continue;
+          if (results.some(r => r.url === link.href)) continue;
+          const title = (link.textContent || '').trim();
+          if (!title || title.length < 4) continue;
+          let snippet = '';
+          const s = item.querySelector('div[data-testid="resultDescription"], p[class*="description"], p');
+          if (s) snippet = s.textContent.trim();
+          results.push({ title, url: link.href, snippet });
+        }
+        ${genericFallbackSnippet("qwant\\.com")}
+        return results;
+      }
+    `,
+  },
+
+  // ---- Niche engines (not in ROSTER; see NICHES above) ----
+
+  // grep.app — regex/plain code search across ~1M public GitHub repos.
+  // Each hit links a file (a[href*="/blob/"]) inside a container that has
+  // the repo link and a table of matched code lines.
+  grepapp: {
+    url: `https://grep.app/search?q=${encodeURIComponent(query)}`,
+    queryParam: "q",
+    resultExtract: `
+      () => {
+        const results = [];
+        const NUM = ${numResults};
+        const seen = new Set();
+
+        const fileLinks = [...document.querySelectorAll('a[href*="/blob/"]')];
+        for (const fileA of fileLinks) {
+          if (results.length >= NUM) break;
+          if (seen.has(fileA.href)) continue;
+          seen.add(fileA.href);
+
+          // Walk up from the file link to the hit container that holds
+          // the repo link and the code table.
+          let hit = fileA;
+          for (let i = 0; i < 6 && hit && !hit.querySelector('table'); i++) {
+            hit = hit.parentElement;
+          }
+          if (!hit || hit === document.body) continue;
+
+          const repoA = hit.querySelector('a[href^="https://github.com/"]:not([href*="/blob/"])');
+          const row = hit.querySelector('table tr');
+          const code = row ? (row.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 220) : '';
+          const title = [repoA ? repoA.textContent.trim() : '', fileA.textContent.trim()]
+            .filter(Boolean).join(' — ') || fileA.href;
+          results.push({ title, url: fileA.href, snippet: code });
+        }
+        return results;
+      }
+    `,
+  },
+
+  // Million Short — web search that can exclude the top-N most popular
+  // sites, surfacing small/hidden pages. Anonymous users get ~10 free
+  // searches per session; after that it returns 0 results (a sign-in
+  // prompt), which triggers the usual fallback.
+  millionshort: {
+    url: `https://millionshort.com/search?q=${encodeURIComponent(query)}`,
+    queryParam: "q",
+    resultExtract: `
+      () => {
+        const results = [];
+        const NUM = ${numResults};
+        const skipRe = /millionshort\\.com/i;
+
+        const items = document.querySelectorAll('article.card');
+        for (const item of items) {
+          if (results.length >= NUM) break;
+          const link = item.querySelector('h3 a[href^="http"]');
+          if (!link) continue;
+          if (skipRe.test(link.href)) continue;
+          if (results.some(r => r.url === link.href)) continue;
+          const title = (link.textContent || '').trim();
+          if (!title || title.length < 4) continue;
+          let snippet = '';
+          const s = item.querySelector('p.card-snip, p');
+          if (s) snippet = s.textContent.trim();
+          results.push({ title, url: link.href, snippet });
+        }
+        ${genericFallbackSnippet("millionshort\\.com")}
+        return results;
+      }
+    `,
+  },
+
+  // BASE (Bielefeld Academic Search Engine) — 400M+ open-access academic
+  // documents from 11,000+ repositories. Server-rendered results.
+  base: {
+    url: `https://www.base-search.net/Search/Results?lookfor=${encodeURIComponent(query)}&type=all`,
+    queryParam: "lookfor",
+    resultExtract: `
+      () => {
+        const results = [];
+        const NUM = ${numResults};
+        const skipRe = /base-search\\.net/i;
+
+        const items = document.querySelectorAll('li.result');
+        for (const item of items) {
+          if (results.length >= NUM) break;
+          const link = item.querySelector('h2 a.title[href^="http"], h2 a[href^="http"]');
+          if (!link) continue;
+          if (skipRe.test(link.href)) continue;
+          if (results.some(r => r.url === link.href)) continue;
+          // BASE numbers its results ("1. Title") — strip the prefix.
+          const title = (link.textContent || '').replace(/^\\s*\\d+\\.\\s*/, '').trim();
+          if (!title || title.length < 4) continue;
+          let snippet = '';
+          const body = item.querySelector('.record-body');
+          if (body) snippet = (body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 260);
+          results.push({ title, url: link.href, snippet });
+        }
+        ${genericFallbackSnippet("base-search\\.net")}
+        return results;
+      }
+    `,
+  },
 };
 
-// Global timeout
+// Global timeout — scales with how many engines one invocation may attempt
+// (rotation fallbacks and merge mode each require a full navigation).
+const worstCaseEngines = useBrave || pinnedEngine
+  ? 1
+  : mergeEngines
+    ? mergeEngines.length
+    : rotate
+      ? ROSTER.length
+      : 2;
 const globalTimeout = setTimeout(() => {
-  console.error("✗ Global timeout exceeded (90s)");
+  console.error("✗ Global timeout exceeded");
   process.exit(1);
-}, 90000);
+}, 90000 + (worstCaseEngines - 1) * 45000);
 
 async function waitFor(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -287,21 +641,44 @@ async function ensureChromeRunning() {
   }
 }
 
-// Ensure a tab exists, creating one if needed
+// Ensure a tab exists, creating one if needed.
+// We maintain a DEDICATED search tab (recorded by targetId in
+// .search-tab.json) instead of grabbing pages.at(-1): on a browser the
+// user is actively using, the last tab could be any arbitrary page, and
+// navigating it to a search engine would hijack the user's tab.
+const TAB_STATE_PATH = join(__dirname, ".search-tab.json");
+
 async function ensureTab(cdp, initialUrl = null) {
   const pages = await cdp.getPages();
-  let page = pages.at(-1);
 
-  if (!page) {
-    log("No tab found, creating one...");
-    const { targetId } = await cdp.send("Target.createTarget", {
-      url: initialUrl || "about:blank",
-    });
-    await waitFor(1500);
-    const newPages = await cdp.getPages();
-    page = newPages.find(p => p.targetId === targetId) || newPages.at(-1);
+  let tabId = null;
+  try {
+    tabId = JSON.parse(readFileSync(TAB_STATE_PATH, "utf8")).targetId;
+  } catch {}
+
+  let page = tabId ? pages.find((p) => p.targetId === tabId) : null;
+  if (page) {
+    log(`Reusing dedicated search tab ${String(tabId).slice(0, 8)}`);
+    return page;
   }
 
+  log("Creating a dedicated search tab...");
+  const { targetId } = await cdp.send("Target.createTarget", {
+    url: initialUrl || "about:blank",
+  });
+  await waitFor(1500);
+  const newPages = await cdp.getPages();
+  page = newPages.find(p => p.targetId === targetId) || newPages.at(-1);
+  if (page) {
+    try {
+      writeFileSync(
+        TAB_STATE_PATH,
+        JSON.stringify({ targetId: page.targetId, updatedAt: new Date().toISOString() }) + "\n"
+      );
+    } catch {
+      // best-effort
+    }
+  }
   return page;
 }
 
@@ -359,16 +736,85 @@ function waitForNetworkIdle(cdp, sessionId, { timeoutMs = 15000, quietMs = 1200 
   });
 }
 
+// ---------------------------------------------------------------------------
+// Engine rotation & merge helpers
+// ---------------------------------------------------------------------------
+const ROTATION_STATE_PATH = join(__dirname, ".rotation-state.json");
+
+function readRotationState() {
+  try {
+    return JSON.parse(readFileSync(ROTATION_STATE_PATH, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function writeRotationState(engine) {
+  try {
+    writeFileSync(
+      ROTATION_STATE_PATH,
+      JSON.stringify({ lastEngine: engine, updatedAt: new Date().toISOString() }) + "\n"
+    );
+  } catch {
+    // best-effort
+  }
+}
+
+/**
+ * Decide which engines to try and in what order.
+ *  - pinned (--engine / --brave): only that engine
+ *  - merge (--engines): every listed engine, deduped later
+ *  - legacy (--no-rotate): duckduckgo then brave (old fallback chain)
+ *  - rotate (default): start after the last successful engine, wrap around
+ */
+function buildSequence() {
+  if (pinnedEngine) return { mode: "pinned", sequence: [pinnedEngine] };
+  if (mergeEngines) return { mode: "merge", sequence: mergeEngines };
+  if (!rotate) return { mode: "legacy", sequence: ["duckduckgo", "brave"] };
+
+  const state = readRotationState();
+  const lastIdx = ROSTER.includes(state.lastEngine) ? ROSTER.indexOf(state.lastEngine) : -1;
+  const start = (lastIdx + 1) % ROSTER.length;
+  const sequence = [];
+  for (let i = 0; i < ROSTER.length; i++) {
+    sequence.push(ROSTER[(start + i) % ROSTER.length]);
+  }
+  return { mode: "rotate", sequence };
+}
+
+function normalizeUrl(u) {
+  try {
+    const x = new URL(u);
+    x.hash = "";
+    for (const p of ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "ref"]) {
+      x.searchParams.delete(p);
+    }
+    return x.origin + x.pathname + x.search;
+  } catch {
+    return u;
+  }
+}
+
+/** Merge per-engine result lists, dedupe by normalized URL. */
+function mergeResults(perEngine) {
+  const seen = new Set();
+  const merged = [];
+  for (const { engine, results } of perEngine) {
+    for (const r of results) {
+      const key = normalizeUrl(r.url);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ ...r, engine });
+    }
+  }
+  return merged;
+}
+
 async function search(engine, cdp, sessionId, query) {
   const config = SEARCH_ENGINES[engine];
   log(`Using ${engine} search...`);
 
-  const searchUrls = {
-    duckduckgo: `https://duckduckgo.com/?q=${encodeURIComponent(query)}`,
-    brave: `https://search.brave.com/search?q=${encodeURIComponent(query)}&source=web`,
-  };
-
-  const searchUrl = searchUrls[engine];
+  const searchUrl = config.url;
   if (!searchUrl) {
     throw new Error(`Unknown engine: ${engine}`);
   }
@@ -419,7 +865,7 @@ async function search(engine, cdp, sessionId, query) {
   try {
     const current = await cdp.evaluate(sessionId, `(() => {
       const u = new URL(location.href);
-      const q = u.searchParams.get('q');
+      const q = u.searchParams.get(${JSON.stringify(config.queryParam)});
       return { href: location.href, queryParam: q, title: document.title };
     })()`, 5000);
     log(`Post-nav URL: ${current && current.href} | q="${current && current.queryParam}"`);
@@ -432,9 +878,19 @@ async function search(engine, cdp, sessionId, query) {
     log("URL sanity check failed (non-fatal):", e.message);
   }
 
-  // Extract results
+  // Extract results. SPA engines (Ecosia, Qwant, Swisscows) render results
+  // client-side and may still show a loading skeleton when network-idle
+  // fires, so poll the extractor until results appear or the deadline
+  // passes. No re-navigation is needed — the results render in place.
   log("Extracting results...");
-  const results = await cdp.evaluate(sessionId, `(${config.resultExtract})()`);
+  let results = [];
+  const extractDeadline = Date.now() + 12000;
+  while (true) {
+    results = await cdp.evaluate(sessionId, `(${config.resultExtract})()`);
+    if (Array.isArray(results) && results.length > 0) break;
+    if (Date.now() > extractDeadline) break;
+    await waitFor(600);
+  }
   return results;
 }
 
@@ -466,24 +922,56 @@ async function main() {
   log("attaching to page...");
   const sessionId = await cdp.attachToPage(page.targetId);
 
+  const plan = buildSequence();
   let results = [];
-  const engines = useBrave ? ["brave"] : ["duckduckgo", "brave"];
+  let successfulEngine = null;
   let lastError = null;
 
-  for (const engine of engines) {
-    try {
-      results = await search(engine, cdp, sessionId, query);
-      if (results && results.length > 0) {
-        log(`Got ${results.length} results from ${engine}`);
-        break;
+  if (plan.mode === "merge") {
+    // Merge mode: run EVERY engine in the list; failures are non-fatal.
+    if (plan.sequence.length > 2) {
+      console.error(`ℹ Merging ${plan.sequence.length} engines — this can take a couple of minutes...`);
+    }
+    const perEngine = [];
+    for (const engine of plan.sequence) {
+      try {
+        const r = await search(engine, cdp, sessionId, query);
+        if (r && r.length > 0) {
+          log(`Got ${r.length} results from ${engine}`);
+          perEngine.push({ engine, results: r });
+        } else {
+          console.error(`⚠ ${engine}: no results`);
+        }
+      } catch (e) {
+        log(`${engine} search failed:`, e.message);
+        lastError = e;
+        console.error(`⚠ ${engine} failed: ${e.message}`);
       }
-    } catch (e) {
-      log(`${engine} search failed:`, e.message);
-      lastError = e;
-
-      if (!useBrave && engine === "duckduckgo" && engines.indexOf(engine) < engines.length - 1) {
-        console.error(`⚠ DuckDuckGo failed, falling back to Brave Search...`);
+    }
+    if (perEngine.length > 0) results = mergeResults(perEngine);
+    if (perEngine.length > 0) successfulEngine = perEngine[0].engine;
+  } else {
+    for (const engine of plan.sequence) {
+      try {
+        results = await search(engine, cdp, sessionId, query);
+        if (results && results.length > 0) {
+          log(`Got ${results.length} results from ${engine}`);
+          results = results.map((r) => ({ ...r, engine }));
+          successfulEngine = engine;
+          break;
+        }
+        log(`${engine} returned 0 results`);
+      } catch (e) {
+        log(`${engine} search failed:`, e.message);
+        lastError = e;
+        const next = plan.sequence[plan.sequence.indexOf(engine) + 1];
+        if (next) console.error(`⚠ ${engine} failed, falling back to ${next}...`);
       }
+    }
+    // Rotate: remember the engine that succeeded so the next invocation
+    // starts with the following engine in the roster.
+    if (plan.mode === "rotate" && successfulEngine) {
+      writeRotationState(successfulEngine);
     }
   }
 
@@ -493,7 +981,7 @@ async function main() {
     if (lastError) {
       console.error("✗ Search failed:", lastError.message);
     } else {
-      console.error("✗ No results found");
+      console.error(`✗ No results found (tried: ${plan.sequence.join(", ")})`);
     }
     process.exit(1);
   }
@@ -503,6 +991,7 @@ async function main() {
     const r = results[i];
     if (i > 0) console.log("");
     console.log(`--- Result ${i + 1} ---`);
+    if (r.engine) console.log(`Engine: ${r.engine}`);
     console.log(`Title: ${r.title}`);
     console.log(`URL: ${r.url}`);
     if (r.snippet) console.log(`Snippet: ${r.snippet}`);

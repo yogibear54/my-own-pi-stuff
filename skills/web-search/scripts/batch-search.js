@@ -8,8 +8,10 @@
  * workloads. Concurrent execution would cross-contaminate results.
  *
  * Usage:
- *   batch-search.js "query one" "query two" "query three"     # duckduckgo x3
+ *   batch-search.js "query one" "query two" "query three"     # rotate x3
  *   batch-search.js -n 10 "query one" "query two"             # 10 results each
+ *   batch-search.js --engine mojeek "query one"               # pin one engine
+ *   batch-search.js --engines duckduckgo,mojeek "q1"          # merge + dedupe
  *   batch-search.js --brave "query one" "query two"           # brave for all
  *
  * Each query's output is wrapped in clear begin/end delimiters so the
@@ -26,6 +28,9 @@ const args = process.argv.slice(2);
 const queries = [];
 let numResults = null;
 let useBrave = false;
+let engine = null;
+let enginesList = null;
+let useAll = false;
 
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
@@ -34,13 +39,21 @@ for (let i = 0; i < args.length; i++) {
     i++;
   } else if (a === "--brave") {
     useBrave = true;
+  } else if (a === "--engine" && args[i + 1]) {
+    engine = args[i + 1];
+    i++;
+  } else if (a === "--engines" && args[i + 1]) {
+    enginesList = args[i + 1];
+    i++;
+  } else if (a === "--all") {
+    useAll = true;
   } else if (!a.startsWith("-")) {
     queries.push(a);
   }
 }
 
 if (queries.length === 0) {
-  console.log('Usage: batch-search.js [-n <num>] [--brave] "query 1" "query 2" ...');
+  console.log('Usage: batch-search.js [-n <num>] [--engine <name>] [--engines a,b,c] [--all] [--brave] "query 1" "query 2" ...');
   console.log("");
   console.log("Runs each query SEQUENTIALLY through search.js. Do NOT parallelise.");
   process.exit(1);
@@ -53,6 +66,9 @@ for (let i = 0; i < queries.length; i++) {
   const q = queries[i];
   const childArgs = [searchScript, q];
   if (numResults !== null) childArgs.push("-n", String(numResults));
+  if (engine) childArgs.push("--engine", engine);
+  if (enginesList) childArgs.push("--engines", enginesList);
+  if (useAll) childArgs.push("--all");
   if (useBrave) childArgs.push("--brave");
 
   console.log(`\n========== BEGIN QUERY ${i + 1}/${queries.length} ==========`);
