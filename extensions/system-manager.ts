@@ -6,8 +6,14 @@
  *
  * Sources:
  *   ~/.pi/agent-git/{category}/item
- *   ~/.agents-3rdparty/<provider>/skills/item  (3rd-party skills)
- * Target: ~/.pi/agent/{category}/item  (symlink)
+ *   ~/.agents-3rdparty/<provider>/skills/[group/]item  (3rd-party skills)
+ * Target: ~/.pi/agent/{category}/item  (symlink, nested paths mirrored)
+ *
+ * Skill categories are discovered recursively: any directory containing a
+ * SKILL.md is a skill (mirroring pi's loadSkillsFromDir rules). Directories
+ * that only contain skills deeper down (e.g. mengto-design/skills/web-design/)
+ * are shown as group rows; pressing enter on a group row enables/disables
+ * every skill under it.
  *
  * Items marked with ✓ are symlinked (active), items with ✗ are not (inactive).
  * Selecting an item toggles its symlink state.
@@ -27,12 +33,13 @@ import {
 	lstatSync,
 	mkdirSync,
 	readdirSync,
+	realpathSync,
 	statSync,
 	symlinkSync,
 	unlinkSync,
 } from "node:fs";
 import type { Dirent } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 const HOME = process.env.HOME || "/root";
 const AGENT_GIT_DEFAULT = join(HOME, ".pi", "agent-git");
@@ -54,7 +61,7 @@ interface Category {
 	name: string;
 	sourceDir: string;
 	targetDir: string;
-	type: "file" | "dir" | "mixed";
+	type: "file" | "skills" | "mixed";
 	extension?: string; // when type === "file", only include files with this suffix
 }
 
@@ -97,13 +104,13 @@ function discoverThirdPartySkillCategories(): Category[] {
 			name: `3rd-party · ${provider}`,
 			sourceDir: skillsDir,
 			targetDir: join(AGENT, "skills", provider),
-			type: "dir",
+			type: "skills",
 		});
 	}
 	return categories;
 }
 
-function buildCategories(sourceDir: string): Category[] {
+export function buildCategories(sourceDir: string): Category[] {
 	return [
 		{
 			name: "Root Config Files",
@@ -121,7 +128,7 @@ function buildCategories(sourceDir: string): Category[] {
 			name: "Skills",
 			sourceDir: join(sourceDir, "skills"),
 			targetDir: join(AGENT, "skills"),
-			type: "dir",
+			type: "skills",
 		},
 		...discoverThirdPartySkillCategories(),
 		{
@@ -140,21 +147,62 @@ function buildCategories(sourceDir: string): Category[] {
 	];
 }
 
-function getItems(category: Category): string[] {
+/**
+ * Recursively find skill roots under a skills directory, returning their paths
+ * relative to sourceDir (e.g. "web-design/gsap"). Mirrors pi's discovery rules
+ * (loadSkillsFromDir): a directory containing SKILL.md is a skill root and is
+ * not recursed into further. Directories without SKILL.md that contain skills
+ * deeper down act as groups (e.g. "web-design"). Guards against symlink cycles
+ * via a visited set of resolved paths.
+ */
+export function findSkillRoots(sourceDir: string): string[] {
+	const results: string[] = [];
+	const seen = new Set<string>();
+
+	const walk = (absDir: string, rel: string): void => {
+		let real: string;
+		try {
+			real = realpathSync(absDir);
+		} catch {
+			return;
+		}
+		if (seen.has(real)) return; // symlink cycle
+		seen.add(real);
+
+		let entries: Dirent[];
+		try {
+			entries = readdirSync(absDir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+
+		const hasSkillMd = entries.some(
+			(e) => e.name === "SKILL.md" && entryKind(e, absDir) === "file",
+		);
+		if (hasSkillMd) {
+			if (rel) results.push(rel);
+			return;
+		}
+
+		for (const e of entries) {
+			if (e.name.startsWith(".") || e.name === "node_modules") continue;
+			if (entryKind(e, absDir) !== "dir") continue;
+			walk(join(absDir, e.name), rel ? `${rel}/${e.name}` : e.name);
+		}
+	};
+
+	walk(sourceDir, "");
+	return results.sort();
+}
+
+export function getItems(category: Category): string[] {
 	if (!existsSync(category.sourceDir)) return [];
 
-	const entries = readdirSync(category.sourceDir, { withFileTypes: true });
-
-	if (category.type === "dir") {
-		return entries
-			.filter(
-				(d) =>
-					!d.name.startsWith(".") &&
-					entryKind(d, category.sourceDir) === "dir",
-			)
-			.map((d) => d.name)
-			.sort();
+	if (category.type === "skills") {
+		return findSkillRoots(category.sourceDir);
 	}
+
+	const entries = readdirSync(category.sourceDir, { withFileTypes: true });
 
 	if (category.type === "mixed") {
 		return entries
@@ -192,7 +240,7 @@ function isActive(category: Category, item: string): boolean {
 	}
 }
 
-function toggleLink(category: Category, item: string): boolean {
+export function toggleLink(category: Category, item: string): boolean {
 	const target = join(category.targetDir, item);
 	const source = join(category.sourceDir, item);
 
@@ -214,6 +262,14 @@ function toggleLink(category: Category, item: string): boolean {
 		if (existsSync(target)) {
 			const stat = lstatSync(target);
 			if (!stat.isSymbolicLink()) return false;
+		}
+		// Create intermediate directories for nested skill paths, refusing to
+		// write through a symlinked parent (e.g. a stale whole-group symlink)
+		const parent = dirname(target);
+		if (existsSync(parent)) {
+			if (lstatSync(parent).isSymbolicLink()) return false;
+		} else {
+			mkdirSync(parent, { recursive: true });
 		}
 		// Activate: create symlink
 		try {
@@ -284,6 +340,55 @@ export default function systemManager(pi: ExtensionAPI) {
 			}
 
 			await ctx.ui.custom<void>((tui, theme, _kb, done) => {
+				/**
+				 * Push rows for a category's items in one section (enabled or
+				 * disabled), inserting a group row whenever the parent path of the
+				 * sorted items changes (e.g. "web-design/"). Group rows cycle a
+				 * bulk toggle: enter enables/disables every skill under them.
+				 */
+				function pushSkillRows(
+					result: SettingItem[],
+					cat: Category,
+					items: ItemInfo[],
+				): void {
+					let lastGroup: string | null = null;
+					for (const item of items) {
+						const parent = dirname(item.name);
+						const groupPath = parent === "." ? "" : parent;
+						if (groupPath !== lastGroup) {
+							lastGroup = groupPath;
+							if (groupPath) {
+								const groupItems = allItems.filter(
+									(i) =>
+										i.category.name === cat.name &&
+										i.name.startsWith(`${groupPath}/`),
+								);
+								const allActive = groupItems.every((i) => i.active);
+								const depth = groupPath.split("/").length;
+								result.push({
+									id: `${cat.name}::__group__${groupPath}`,
+									label: theme.fg(
+										"muted",
+										`${"  ".repeat(depth + 1)}${groupPath}/`,
+									),
+									description: `Toggle all ${groupItems.length} skills under ${groupPath}/`,
+									currentValue: allActive
+										? "disable all"
+										: "enable all",
+									values: ["enable all", "disable all"],
+								});
+							}
+						}
+						const depth = item.name.split("/").length;
+						result.push({
+							id: `${item.category.name}::${item.name}`,
+							label: `${"  ".repeat(depth + 2)}${basename(item.name)}`,
+							currentValue: item.active ? "active" : "inactive",
+							values: ["active", "inactive"],
+						});
+					}
+				}
+
 				function buildSettingItems(): SettingItem[] {
 					const result: SettingItem[] = [];
 
@@ -315,14 +420,7 @@ export default function systemManager(pi: ExtensionAPI) {
 								values: [],
 							});
 						} else {
-							for (const item of enabled) {
-								result.push({
-									id: `${item.category.name}::${item.name}`,
-									label: `      ${item.name}`,
-									currentValue: "active",
-									values: ["active", "inactive"],
-								});
-							}
+							pushSkillRows(result, cat, enabled);
 						}
 					}
 
@@ -354,14 +452,7 @@ export default function systemManager(pi: ExtensionAPI) {
 								values: [],
 							});
 						} else {
-							for (const item of disabled) {
-								result.push({
-									id: `${item.category.name}::${item.name}`,
-									label: `      ${item.name}`,
-									currentValue: "inactive",
-									values: ["active", "inactive"],
-								});
-							}
+							pushSkillRows(result, cat, disabled);
 						}
 					}
 
@@ -407,6 +498,49 @@ export default function systemManager(pi: ExtensionAPI) {
 							(c) => c.name === catName,
 						);
 						if (!category) return;
+
+						// Group row: bulk-toggle every skill under the group path
+						if (itemName.startsWith("__group__")) {
+							const groupPath = itemName.slice(
+								"__group__".length,
+							);
+							const groupItems = allItems.filter(
+								(i) =>
+									i.category.name === catName &&
+									i.name.startsWith(`${groupPath}/`),
+							);
+							if (groupItems.length === 0) return;
+							const allActive = groupItems.every(
+								(i) => i.active,
+							);
+							const wantActive = !allActive;
+							let changed = 0;
+							for (const gi of groupItems) {
+								if (gi.active === wantActive) continue;
+								gi.active = toggleLink(category, gi.name);
+								if (gi.active === wantActive) changed++;
+								settingsList.updateValue(
+									`${catName}::${gi.name}`,
+									gi.active ? "active" : "inactive",
+								);
+							}
+							const nowAllActive = groupItems.every(
+								(i) => i.active,
+							);
+							settingsList.updateValue(
+								id,
+								nowAllActive ? "disable all" : "enable all",
+							);
+							const verb = allActive
+								? "Disabled"
+								: "Enabled";
+							const mark = allActive ? "✗" : "✓";
+							ctx.ui.notify(
+								`${mark} ${verb} ${changed} skills under ${groupPath}/`,
+								"info",
+							);
+							return;
+						}
 
 						const found = allItems.find(
 							(i) =>
