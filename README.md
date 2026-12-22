@@ -17,6 +17,7 @@ Extensions live in `extensions/`. They're TypeScript files (or directories with 
 | **answer** | Command (`/answer`) | Extracts questions from the last assistant response and presents an interactive TUI to navigate and answer them |
 | **balance-sheet** | Command + Tool (`/balance-sheet`, `balance_sheet` tool) | Extracts accounting PDFs via the pdf-extractor skill and generates structured balance sheets |
 | **btw** | Session hook | Enriches the system prompt with contextual project/session information |
+| **capability-fit** | Command (`/fit`) | *(mine)* Analyses a request, proposes which skills/extensions to enable or disable, flags capability gaps, and manages a research backlog (overlay inspector) |
 | **code-nav** | Tools | Symbol-level source code navigation (go-to-definition, find-references, symbol listing) powered by Tree-sitter with a persistent SQLite index |
 | **context** | Command (`/context`) | TUI dashboard showing loaded extensions, skills, project context files, and context window usage (tokens/cost) |
 | **files** | Command (`/files`, `/diff`) | File picker for the current git tree + session-referenced files, with quick actions (reveal, open, edit, diff) |

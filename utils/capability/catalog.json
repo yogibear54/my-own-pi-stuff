@@ -1,0 +1,316 @@
+{
+  "version": 1,
+  "protected": [
+    "system-manager",
+    "tools",
+    "capability-fit",
+    "notify"
+  ],
+  "extensions": {
+    "answer": {
+      "description": "Extracts questions from the last assistant message and presents an interactive Q&A screen to answer them.",
+      "tags": [
+        "questions",
+        "qa",
+        "answer",
+        "interactive",
+        "ui"
+      ],
+      "when": "Use when answering several questions raised by the assistant in one pass."
+    },
+    "balance-sheet": {
+      "description": "Extracts accounting PDFs and generates structured balance sheets via a dedicated tool and /balance-sheet command.",
+      "tags": [
+        "accounting",
+        "balance-sheet",
+        "finance",
+        "extraction",
+        "statements"
+      ],
+      "when": "Use for accounting PDFs, financial statements, or balance sheet generation."
+    },
+    "browser-picker": {
+      "description": "Connects to a companion Chrome extension to pick page elements and inject them into the conversation.",
+      "tags": [
+        "browser",
+        "web",
+        "ui",
+        "element",
+        "picker",
+        "html",
+        "css"
+      ],
+      "when": "Use when selecting or inspecting live web page elements."
+    },
+    "btw": {
+      "description": "Opens a lightweight side-chat popover for quick questions without derailing the main conversation.",
+      "tags": [
+        "side-chat",
+        "popover",
+        "questions",
+        "chat"
+      ],
+      "when": "Use for quick side questions or tangents that should not pollute the main thread."
+    },
+    "capability-fit": {
+      "description": "Analyses a request, proposes which skills and extensions to enable or disable, records capability gaps, and manages a backlog of future builds.",
+      "tags": [
+        "fit",
+        "capabilities",
+        "skills",
+        "extensions",
+        "selector",
+        "config",
+        "backlog"
+      ],
+      "when": "Use to configure capabilities for a task or inspect the capability backlog.",
+      "protected": true
+    },
+    "code-nav": {
+      "description": "Symbol-level source code navigation with go-to-definition, find-references, and symbol listing backed by Tree-sitter and SQLite.",
+      "tags": [
+        "code",
+        "navigation",
+        "symbols",
+        "references",
+        "definition",
+        "refactor"
+      ],
+      "when": "Use for navigating or understanding a large codebase."
+    },
+    "context": {
+      "description": "Shows what is loaded and available (extensions, skills, context usage, session cost) in a compact TUI view.",
+      "tags": [
+        "context",
+        "usage",
+        "status",
+        "info",
+        "tokens",
+        "session"
+      ],
+      "when": "Use to inspect loaded resources or context window usage."
+    },
+    "debugger": {
+      "description": "Structured debugging loop with a live telemetry overlay, log server, bug/hypothesis tracking, and snippet injection tools.",
+      "tags": [
+        "debug",
+        "debugger",
+        "logs",
+        "overlay",
+        "telemetry",
+        "troubleshooting"
+      ],
+      "when": "Use for systematic debugging sessions and inspecting runtime logs."
+    },
+    "edit-plus": {
+      "description": "A superset of the built-in edit tool with replaceAll, whitespace-tolerant matching, and extra edit options.",
+      "tags": [
+        "files",
+        "coding",
+        "tool",
+        "replace",
+        "bulk"
+      ],
+      "when": "Use when editing files, especially bulk renames or tolerant edits."
+    },
+    "files": {
+      "description": "Lists files in the current git tree and offers quick actions like reveal, open, edit, or diff; also provides /diff.",
+      "tags": [
+        "files",
+        "diff",
+        "git",
+        "picker",
+        "browse"
+      ],
+      "when": "Use to browse project files or review diffs."
+    },
+    "loop": {
+      "description": "Runs a follow-up loop that keeps sending a prompt until a breakout condition or tool signal succeeds.",
+      "tags": [
+        "loop",
+        "automation",
+        "iterate",
+        "tests",
+        "repeat"
+      ],
+      "when": "Use for iterative tasks such as repeating until tests pass."
+    },
+    "multi-edit": {
+      "description": "Replaces the built-in edit tool with multi-file edits and Codex-style apply_patch support.",
+      "tags": [
+        "patch",
+        "multi-file",
+        "coding",
+        "tool"
+      ],
+      "when": "Use for applying multi-location or patch-style code changes."
+    },
+    "notify": {
+      "description": "Sends a native desktop notification when the agent finishes and is waiting for input.",
+      "tags": [
+        "notify",
+        "notification",
+        "desktop",
+        "alert"
+      ],
+      "when": "Always useful; kept active so long-running tasks can alert you.",
+      "protected": true
+    },
+    "pi-draw": {
+      "description": "Opens a browser drawing canvas (tldraw) and attaches the exported image to the current prompt.",
+      "tags": [
+        "draw",
+        "diagram",
+        "image",
+        "canvas",
+        "sketch",
+        "visual"
+      ],
+      "when": "Use when sketching or annotating a visual to attach to the conversation."
+    },
+    "plan-mode": {
+      "description": "Read-only exploration mode that disables write tools, restricts bash, and tracks plan steps.",
+      "tags": [
+        "plan",
+        "planning",
+        "read-only",
+        "exploration",
+        "safe"
+      ],
+      "when": "Use when planning changes without modifying files."
+    },
+    "questionnaire": {
+      "description": "Tool for asking the user one or more structured questions with tabs and optional custom answers.",
+      "tags": [
+        "questions",
+        "questionnaire",
+        "clarify",
+        "interactive",
+        "ui"
+      ],
+      "when": "Use when requirements need clarification or choices from the user."
+    },
+    "quick-review": {
+      "description": "Runs a focused code review in the current session for bugs, security issues, and error-handling gaps.",
+      "tags": [
+        "review",
+        "code-review",
+        "analysis",
+        "bugs",
+        "security"
+      ],
+      "when": "Use for a quick review of files or directories."
+    },
+    "rate-limit": {
+      "description": "Tracks provider quota and rate-limit reset times in the footer and via /quota.",
+      "tags": [
+        "quota",
+        "rate-limit",
+        "status",
+        "provider",
+        "usage"
+      ],
+      "when": "Use when monitoring model quota or rate limits."
+    },
+    "review": {
+      "description": "Code review command supporting GitHub pull requests, base-branch diffs, uncommitted changes, and specific commits.",
+      "tags": [
+        "review",
+        "code-review",
+        "git",
+        "pull-request",
+        "diff"
+      ],
+      "when": "Use to review git changes or a pull request."
+    },
+    "split-fork": {
+      "description": "Forks the current session into a new pi process in a new terminal window, optionally with a prompt.",
+      "tags": [
+        "split",
+        "fork",
+        "session",
+        "terminal",
+        "parallel"
+      ],
+      "when": "Use to branch work into a parallel pi session."
+    },
+    "stream-output": {
+      "description": "Adds a --stream flag that streams thinking, text, and tool output to stderr with formatted prefixes.",
+      "tags": [
+        "stream",
+        "output",
+        "cli",
+        "debug",
+        "print-mode"
+      ],
+      "when": "Use with print mode when raw streaming output is needed."
+    },
+    "subagents-check": {
+      "description": "Detects when the pi-subagents-lite package failed to load and warns with an install hint.",
+      "tags": [
+        "subagents",
+        "check",
+        "diagnostics",
+        "agent",
+        "packages"
+      ],
+      "when": "Useful diagnostic for subagent routing; not task-specific."
+    },
+    "system-manager": {
+      "description": "Provides /system to enable or disable skills, extensions, prompts, utils, and root config via symlinks.",
+      "tags": [
+        "system",
+        "config",
+        "skills",
+        "extensions",
+        "enable",
+        "disable",
+        "symlink"
+      ],
+      "when": "Core configuration management; keep active.",
+      "protected": true
+    },
+    "todos": {
+      "description": "File-based todo management for tracking multi-step tasks in .pi/todos.",
+      "tags": [
+        "todo",
+        "tasks",
+        "planning",
+        "tracking"
+      ],
+      "when": "Use when tracking multi-step work."
+    },
+    "tools": {
+      "description": "Provides /tools to enable or disable individual tools interactively, persisted per session.",
+      "tags": [
+        "tools",
+        "config",
+        "enable",
+        "disable"
+      ],
+      "when": "Core tool management; keep active.",
+      "protected": true
+    },
+    "tutorial": {
+      "description": "Creates, expands, and updates interactive codebase tutorials with namespaced /tutorial commands and tools.",
+      "tags": [
+        "tutorial",
+        "docs",
+        "documentation",
+        "learning",
+        "onboarding"
+      ],
+      "when": "Use when generating or updating codebase tutorials."
+    },
+    "whimsical": {
+      "description": "Replaces working spinner messages with playful whimsical phrases.",
+      "tags": [
+        "fun",
+        "spinner",
+        "cosmetic",
+        "messages"
+      ],
+      "when": "Purely cosmetic; unrelated to task work."
+    }
+  }
+}
