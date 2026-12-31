@@ -9,13 +9,19 @@ import { tmpdir } from "node:os";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const useProfile = args.includes("--profile");
-const useHeadless = args.includes("--headless");
 
-if (args.find(a => a.startsWith("-") && a !== "--profile" && a !== "--headless")) {
-  console.log("Usage: start.js [--profile] [--headless]");
+// Headless mode is disabled: a visible browser is required so bot
+// challenges (CAPTCHAs) can be solved manually.
+if (args.includes("--headless")) {
+  console.error("✗ --headless is disabled: a visible browser is required so");
+  console.error("  bot challenges (CAPTCHAs) can be solved manually.");
+  process.exit(1);
+}
+
+if (args.find(a => a.startsWith("-") && a !== "--profile")) {
+  console.log("Usage: start.js [--profile]");
   console.log("\nOptions:");
   console.log("  --profile   Copy your default Chrome profile (cookies, logins)");
-  console.log("  --headless  Run Chrome in headless mode (no GUI needed)");
   process.exit(1);
 }
 
@@ -110,10 +116,6 @@ const chromeArgs = [
   "--no-default-browser-check",
   "--disable-features=ProfilePicker",
 ];
-if (useHeadless) {
-  chromeArgs.push("--headless=new");
-}
-
 const child = spawn("/usr/bin/google-chrome", chromeArgs, {
   detached: true,
   stdio: ["ignore", "ignore", "pipe"],
@@ -146,7 +148,7 @@ if (!connected) {
   console.error("");
   console.error("  Possible causes:");
   console.error("    • Another Chrome instance is locking the profile directory");
-  console.error("    • Display server not available (try --headless)");
+  console.error("    • Display server not available (a visible browser is required, check DISPLAY)");
   console.error("    • Chrome crashed on startup");
   console.error("");
   console.error("  Chrome stderr log: " + DEBUG_LOG);
@@ -166,7 +168,6 @@ if (!connected) {
   console.error("");
   console.error("  Try:");
   console.error("    pkill -f google-chrome; sleep 2; ./scripts/start.js");
-  console.error("    ./scripts/start.js --headless");
   process.exit(1);
 }
 
@@ -174,4 +175,4 @@ if (!connected) {
 const watcherPath = join(__dirname, "watch.js");
 spawn(process.execPath, [watcherPath], { detached: true, stdio: "ignore" }).unref();
 
-log("✓ Chrome started on :" + PORT + (useProfile ? " with your profile" : "") + (useHeadless ? " (headless)" : ""));
+log("✓ Chrome started on :" + PORT + (useProfile ? " with your profile" : "") + " (visible)");

@@ -80,7 +80,6 @@ If auto-start fails, start Chrome manually:
 ```bash
 {baseDir}/../web-browser/scripts/start.js              # Fresh profile
 {baseDir}/../web-browser/scripts/start.js --profile    # Copy your profile (cookies, logins)
-{baseDir}/../web-browser/scripts/start.js --headless   # No GUI needed
 ```
 
 `niche-search.js` has no prerequisites (plain HTTP).

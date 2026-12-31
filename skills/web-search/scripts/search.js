@@ -907,7 +907,6 @@ async function main() {
     console.error("");
     console.error("  Auto-start failed. Try manually:");
     console.error("    cd ~/.pi/agent/skills/web-browser && ./scripts/start.js");
-    console.error("    cd ~/.pi/agent/skills/web-browser && ./scripts/start.js --headless  # no GUI");
     process.exit(1);
   }
 

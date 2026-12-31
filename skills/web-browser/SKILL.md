@@ -13,8 +13,9 @@ Minimal CDP tools for collaborative site exploration.
 ```bash
 ./scripts/start.js              # Fresh profile
 ./scripts/start.js --profile    # Copy your profile (cookies, logins)
-./scripts/start.js --headless   # No GUI needed (e.g. on headless servers)
 ```
+
+Headless mode is disabled — Chrome always launches with a visible window so bot challenges (CAPTCHAs) can be solved manually. Passing `--headless` is an error.
 
 Start Chrome on `:9222` with remote debugging. Requires `google-chrome` installed on Linux.
 
