@@ -57,6 +57,17 @@ When more than one tab is open, target the tab whose URL contains a substring. I
 Screenshot current viewport, returns temp file path. `--mobile` emulates a
 390x844 (iPhone-sized) viewport with deviceScaleFactor 2.
 
+To screenshot a specific tab instead of the last one, match its URL:
+
+```bash
+./scripts/shot-til.js example.com
+./scripts/shot-til.js example.com --mobile
+./scripts/shot-til.js example.com --out /tmp/page.png --wait 1500
+```
+
+`--out` writes to an explicit path, `--wait N` sets the settle delay in ms
+(default 800).
+
 ## Pick Elements
 
 ```bash

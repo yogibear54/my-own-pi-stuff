@@ -5,11 +5,12 @@
 import WebSocket from "ws";
 
 export async function connect(timeout = 5000) {
+  const PORT = parseInt(process.env.CHROME_PORT || "9222");
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeout);
 
   try {
-    const resp = await fetch("http://localhost:9222/json/version", {
+    const resp = await fetch(`http://localhost:${PORT}/json/version`, {
       signal: controller.signal,
     });
     const { webSocketDebuggerUrl } = await resp.json();
@@ -34,7 +35,7 @@ export async function connect(timeout = 5000) {
   } catch (e) {
     clearTimeout(timeoutId);
     if (e.name === "AbortError") {
-      throw new Error("Connection timeout - is Chrome running with --remote-debugging-port=9222?");
+      throw new Error(`Connection timeout - is Chrome running with --remote-debugging-port=${PORT}?`);
     }
     throw e;
   }
