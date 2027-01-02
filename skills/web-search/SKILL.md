@@ -84,6 +84,39 @@ If auto-start fails, start Chrome manually:
 
 `niche-search.js` has no prerequisites (plain HTTP).
 
+### Headless bot-wall fallback (self-recovery)
+
+Search engines bot-wall HEADLESS browsers: the results SPA renders an empty
+shell and every extractor sees 0 results even though the page loaded. When
+the Chrome on the current debug port was started by something else (a
+scraper, CI, a test run), it is often headless — so if every engine in an
+invocation returned 0 results AND the attached Chrome is headless
+(`HeadlessChrome` in the `/json/version` User-Agent), `search.js` recovers
+by itself:
+
+1. Spawns (or reuses) a **headed** Chrome on a fallback port (9333, first
+   free of 9333–9342) with a fresh throwaway profile (`/tmp/websearch-headed-*`),
+   flags mirroring `start.js`. It never touches the Chrome already on the
+   current port — that Chrome may hold someone's sessions.
+2. Re-runs the exact same invocation as a child process pointed at the
+   headed browser and exits with its code. A Chrome window appears; results
+   print as usual (exit 0).
+3. Persists the port to `.headed-port.json` — while that browser stays up,
+   later invocations go **straight** to it (no doomed headless attempt
+   first). Delete the file or kill that Chrome to return to the default
+   port.
+
+Env knobs:
+- `SEARCH_NO_HEADED_FALLBACK=1` — disable (plain `✗ No results found`, exit 1).
+- `CHROME_PORT=<port>` — explicit debug port; still falls back if that port's
+  Chrome turns out to be headless.
+
+No headed fallback without a display: with no `DISPLAY`/`WAYLAND_DISPLAY`
+(on Linux) the recovery step is skipped with a clear error. The dedicated
+search tab state is per port (`.search-tab-<port>.json`; legacy
+`.search-tab.json` only seeds the first read), so the headless and headed
+browsers never clobber each other's tab.
+
 ---
 
 ## Generalized search — `search.js`
@@ -169,13 +202,15 @@ Snippet: Description from search results
 ## How It Works (browser engines)
 
 1. Acquires a single-instance file lock (refuses to run if another search is in flight)
-2. Checks if Chrome is running; auto-starts it if not
-3. Attaches to a **dedicated search tab** (never a user's own tab); rotation state in `.rotation-state.json`
-4. Navigates to the selected engine's results page (rotation picks the engine; `--engine` pins; `--engines` iterates the list)
-5. Waits for the results page to render (network-idle check + results polling for slow SPAs)
-6. Extracts results (per-engine extractor, with a generic fallback)
-7. Falls back to the next engine in the roster if one fails or returns nothing (merge mode skips failures)
-8. Releases the lock; in rotate mode, records the successful engine for the next invocation
+2. Picks the debug port (explicit `CHROME_PORT` > persisted headed fallback browser if still up > default 9222)
+3. Checks if Chrome is running; auto-starts it if not
+4. Attaches to a **dedicated search tab** (never a user's own tab); rotation state in `.rotation-state.json`
+5. Navigates to the selected engine's results page (rotation picks the engine; `--engine` pins; `--engines` iterates the list)
+6. Waits for the results page to render (network-idle check + results polling for slow SPAs)
+7. Extracts results (per-engine extractor, with a generic fallback)
+8. Falls back to the next engine in the roster if one fails or returns nothing (merge mode skips failures)
+9. If EVERY engine returned 0 results and the Chrome was headless — bot-wall detected — retries the whole search through a spawned headed browser (see *Headless bot-wall fallback* above)
+10. Releases the lock; in rotate mode, records the successful engine for the next invocation
 
 ## When to Use
 

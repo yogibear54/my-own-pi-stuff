@@ -27,8 +27,11 @@
  * batch-search.js for scripted sequential batches.
  */
 
-import { connect } from "../../web-browser/scripts/cdp.js";
-import { execSync } from "node:child_process";
+// cdp.js is imported DYNAMICALLY inside main() — see resolveSearchPort():
+// the debug port can change at runtime (headed bot-wall fallback), and
+// cdp.js reads CHROME_PORT once at import time, so the env must be settled
+// before the import runs.
+import { execSync, spawn, spawnSync } from "node:child_process";
 import {
   openSync,
   closeSync,
@@ -36,11 +39,13 @@ import {
   readFileSync,
   writeFileSync,
   writeSync,
+  existsSync,
+  mkdtempSync,
   constants,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { hostname } from "node:os";
+import { hostname, tmpdir } from "node:os";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEBUG = process.env.DEBUG === "1";
@@ -615,12 +620,179 @@ async function waitFor(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// ---------------------------------------------------------------------------
+// Headed browser fallback (headless bot-wall self-recovery)
+//
+// Search engines bot-wall HEADLESS browsers: the results SPA renders an
+// empty shell and every extractor sees 0 results even though the page
+// loaded fine. A headed Chrome gets full results immediately. When the
+// Chrome on the current debug port was started by something else (a
+// scraper, CI, a test run) it is often headless — so after a total
+// 0-result run we probe the browser, and if it is headless we spawn (or
+// reuse) a headed one on a fallback port and re-run this same invocation
+// through it as a child process. See maybeHeadedFallback() in main().
+// ---------------------------------------------------------------------------
+const HEADED_PORT_STATE = join(__dirname, ".headed-port.json");
+const DEFAULT_CDP_PORT = 9222;
+
+function cdpPort() {
+  return parseInt(process.env.CHROME_PORT || String(DEFAULT_CDP_PORT), 10);
+}
+
+/** Probe a debug endpoint; `headless` comes from the User-Agent header
+ *  (headless=new still reports Browser: Chrome/… but a HeadlessChrome UA). */
+async function probeChrome(port, timeoutMs = 2000) {
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) return { ok: false };
+    const info = await resp.json();
+    return { ok: true, headless: /HeadlessChrome/i.test(info["User-Agent"] || "") };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Decide which debug port this invocation uses:
+ *   1. an explicit CHROME_PORT env — always honoured;
+ *   2. the headed fallback browser from a previous run, if it is still up
+ *      (skips the doomed headless attempt entirely);
+ *   3. the default port.
+ * MUST run before cdp.js is imported — it reads CHROME_PORT once at import
+ * time, which is why that import is dynamic (see main()).
+ */
+async function resolveSearchPort() {
+  if (process.env.CHROME_PORT) return cdpPort();
+  try {
+    const saved = JSON.parse(readFileSync(HEADED_PORT_STATE, "utf8")).port;
+    if (saved && saved !== DEFAULT_CDP_PORT && (await probeChrome(saved)).ok) {
+      log(`Using headed fallback Chrome from a previous run on :${saved}`);
+      process.env.CHROME_PORT = String(saved);
+    }
+  } catch {
+    // no persisted fallback (or unreadable) — use the default port
+  }
+  return cdpPort();
+}
+
+/**
+ * Spawn a HEADED Chrome on `port` with a fresh throwaway profile and wait
+ * for its debug endpoint. Flags mirror web-browser start.js — headed is
+ * deliberate: bot challenges must stay solvable, and headed browsers are
+ * not bot-walled with empty result shells. The profile prefix deliberately
+ * avoids the scrapers' `/tmp/*-chrome-*` reap pattern so a concurrent
+ * project scrape never kills this browser mid-search. Returns true when
+ * the endpoint answers.
+ */
+async function spawnHeadedChrome(port) {
+  if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    console.error("✗ No DISPLAY/WAYLAND_DISPLAY — cannot open a headed browser here.");
+    return false;
+  }
+  let bin = "/usr/bin/google-chrome";
+  if (!existsSync(bin)) {
+    try {
+      bin = execSync(
+        "command -v google-chrome || command -v chromium-browser || command -v chromium",
+        { encoding: "utf8" }
+      ).trim().split("\n")[0];
+    } catch {
+      console.error("✗ No Chrome/Chromium binary found for the headed fallback.");
+      return false;
+    }
+  }
+  const profileDir = mkdtempSync(join(tmpdir(), "websearch-headed-"));
+  const chromeArgs = [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profileDir}`,
+    "--profile-directory=Default",
+    "--disable-search-engine-choice-screen",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-features=ProfilePicker",
+  ];
+  try {
+    const child = spawn(bin, chromeArgs, { detached: true, stdio: "ignore" });
+    child.unref();
+  } catch (e) {
+    console.error(`✗ Failed to spawn ${bin}: ${e.message}`);
+    return false;
+  }
+  for (let i = 0; i < 40; i++) {
+    await waitFor(500);
+    if ((await probeChrome(port, 1000)).ok) return true;
+  }
+  console.error(`✗ Headed Chrome did not open its debug endpoint on :${port} in time.`);
+  return false;
+}
+
+/**
+ * The self-recovery step. Called when a search ended with ZERO results.
+ * If the Chrome we talked to is HEADLESS, the empty shells were almost
+ * certainly a bot-wall — spawn/reuse a headed browser on a fallback port
+ * and re-run this exact invocation as a child process with CHROME_PORT
+ * pointed at it (the child re-imports cdp.js with the new env). Exits the
+ * process with the child's exit code. Returns false when a fallback is
+ * not applicable (caller keeps the plain failure).
+ */
+async function maybeHeadedFallback(triedEngines) {
+  if (process.env.SEARCH_NO_HEADED_FALLBACK === "1") return false;
+  const currentPort = cdpPort();
+  const probe = await probeChrome(currentPort);
+  if (!probe.ok || !probe.headless) return false; // headed (or no) Chrome — a bot-wall isn't the headless problem
+
+  // Reuse the previous fallback browser if it is still up, else take the
+  // first free candidate port (9333..9342).
+  let port = null;
+  try {
+    const saved = JSON.parse(readFileSync(HEADED_PORT_STATE, "utf8")).port;
+    if (saved && saved !== currentPort && (await probeChrome(saved)).ok) port = saved;
+  } catch {}
+  if (!port) {
+    for (let p = 9333; p <= 9342; p++) {
+      const candidate = await probeChrome(p);
+      if (candidate.ok && !candidate.headless) {
+        // An already-running HEADED browser on a fallback port — reuse it
+        // instead of opening yet another window.
+        port = p;
+        log(`Reusing headed Chrome already listening on :${p}`);
+        break;
+      }
+      if (!candidate.ok) {
+        port = p; // free
+        break;
+      }
+      // candidate.ok && headless → someone else's headless Chrome — skip
+    }
+  }
+  if (!port) return false;
+
+  console.error(`⚠ All engines (tried: ${triedEngines.join(", ")}) returned 0 results through the HEADLESS Chrome on :${currentPort}.`);
+  console.error("  Search engines bot-wall headless browsers with empty result shells.");
+
+  if (!(await spawnHeadedChrome(port))) return false;
+  try {
+    writeFileSync(HEADED_PORT_STATE, JSON.stringify({ port, updatedAt: new Date().toISOString() }) + "\n");
+  } catch {}
+
+  console.error(`→ Retrying the search through the headed browser on :${port}...`);
+  releaseLock(); // the retry child must be able to acquire the single-instance lock
+  const child = spawnSync(process.argv[1], process.argv.slice(2), {
+    stdio: "inherit",
+    env: { ...process.env, CHROME_PORT: String(port), SEARCH_NO_HEADED_FALLBACK: "1" },
+  });
+  process.exit(child.status ?? 1);
+}
+
 /**
  * Try to auto-start Chrome via start.js if the debug port isn't responding.
  */
 async function ensureChromeRunning() {
+  const port = cdpPort();
   try {
-    const resp = await fetch("http://localhost:9222/json/version", { signal: AbortSignal.timeout(2000) });
+    const resp = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) });
     if (resp.ok) return; // already running
   } catch {}
 
@@ -642,23 +814,39 @@ async function ensureChromeRunning() {
 }
 
 // Ensure a tab exists, creating one if needed.
-// We maintain a DEDICATED search tab (recorded by targetId in
-// .search-tab.json) instead of grabbing pages.at(-1): on a browser the
-// user is actively using, the last tab could be any arbitrary page, and
-// navigating it to a search engine would hijack the user's tab.
-const TAB_STATE_PATH = join(__dirname, ".search-tab.json");
+// We maintain a DEDICATED search tab (recorded by targetId) instead of
+// grabbing pages.at(-1): on a browser the user is actively using, the last
+// tab could be any arbitrary page, and navigating it to a search engine
+// would hijack the user's tab.
+// The state file is PER DEBUG PORT: the headless default browser and the
+// headed fallback browser have separate target-id spaces, and a targetId
+// from one is meaningless in the other (it would churn a new tab on every
+// run). Reads seed from the legacy shared file once (pre-fallback runs);
+// writes ALWAYS go to the per-port file so the two browsers never
+// clobber each other's tab state.
+function tabStatePaths() {
+  return {
+    perPort: join(__dirname, `.search-tab-${cdpPort()}.json`),
+    legacy: join(__dirname, ".search-tab.json"),
+  };
+}
 
 async function ensureTab(cdp, initialUrl = null) {
   const pages = await cdp.getPages();
+  const { perPort, legacy } = tabStatePaths();
 
   let tabId = null;
-  try {
-    tabId = JSON.parse(readFileSync(TAB_STATE_PATH, "utf8")).targetId;
-  } catch {}
+  for (const statePath of [perPort, legacy]) {
+    try {
+      tabId = JSON.parse(readFileSync(statePath, "utf8")).targetId;
+      if (tabId) break;
+    } catch {}
+  }
 
   let page = tabId ? pages.find((p) => p.targetId === tabId) : null;
   if (page) {
     log(`Reusing dedicated search tab ${String(tabId).slice(0, 8)}`);
+    writeTabState(perPort, page.targetId); // persist per-port, even when seeded from the legacy file
     return page;
   }
 
@@ -669,17 +857,19 @@ async function ensureTab(cdp, initialUrl = null) {
   await waitFor(1500);
   const newPages = await cdp.getPages();
   page = newPages.find(p => p.targetId === targetId) || newPages.at(-1);
-  if (page) {
-    try {
-      writeFileSync(
-        TAB_STATE_PATH,
-        JSON.stringify({ targetId: page.targetId, updatedAt: new Date().toISOString() }) + "\n"
-      );
-    } catch {
-      // best-effort
-    }
-  }
+  if (page) writeTabState(perPort, page.targetId);
   return page;
+}
+
+function writeTabState(statePath, targetId) {
+  try {
+    writeFileSync(
+      statePath,
+      JSON.stringify({ targetId, updatedAt: new Date().toISOString() }) + "\n"
+    );
+  } catch {
+    // best-effort
+  }
 }
 
 /**
@@ -895,6 +1085,12 @@ async function search(engine, cdp, sessionId, query) {
 }
 
 async function main() {
+  // Settle the debug port first — it may switch to the persisted headed
+  // fallback browser — THEN import cdp.js, which reads CHROME_PORT once at
+  // import time.
+  await resolveSearchPort();
+  const { connect } = await import("../../web-browser/scripts/cdp.js");
+
   // Auto-start Chrome if needed
   await ensureChromeRunning();
 
@@ -982,6 +1178,11 @@ async function main() {
     } else {
       console.error(`✗ No results found (tried: ${plan.sequence.join(", ")})`);
     }
+    // Self-recovery: a headless Chrome gets bot-walled with empty result
+    // shells — retry the whole search through a headed browser (exits the
+    // process with the retry child's code when it applies).
+    clearTimeout(globalTimeout);
+    await maybeHeadedFallback(plan.sequence);
     process.exit(1);
   }
 
